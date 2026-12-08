@@ -687,6 +687,7 @@ fn test_handshake_resp_field_names() {
         "padding",
         "peer_info",
         "protocol_version",
+        "server_proof",
         "session_epoch",
         "session_id",
         "session_token",
