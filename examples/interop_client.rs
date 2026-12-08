@@ -49,6 +49,7 @@ struct HandshakeReq {
 
 #[derive(serde::Deserialize, Debug)]
 struct HandshakeResp {
+    server_proof: String,
     protocol_version: Option<i64>,
     session_epoch: Option<u64>,
     success: bool,
@@ -65,6 +66,38 @@ struct HandshakeResp {
     enc_algo: Option<i64>,
     enc_salt: Option<String>,
     enc_salt2: Option<String>,
+}
+
+const SERVER_RESPONSE_PROOF_LABEL: &[u8] = b"tlsvpn server response proof v1";
+const SERVER_RESPONSE_PROOF_DOMAIN: &[u8] = b"tlsvpn handshake response authentication v1\\x00";
+
+fn verify_server_response_proof(proof_hex: &str, raw_json: &[u8], exporter: &[u8]) -> bool {
+    if exporter.len() != 32 || proof_hex.len() != 64 {
+        return false;
+    }
+    let proof = match hex::decode(proof_hex) {
+        Ok(v) if v.len() == 32 => v,
+        _ => return false,
+    };
+    let needle = format!("\\\"server_proof\\\":\\\"{}\\\"", proof_hex);
+    let replacement = b"\\\"server_proof\\\":\\\"\\\"";
+    let Some(pos) = raw_json.windows(needle.len()).position(|w| w == needle.as_bytes()) else {
+        return false;
+    };
+    if raw_json.windows(needle.len()).skip(pos + 1).any(|w| w == needle.as_bytes()) {
+        return false;
+    }
+    let mut unsigned = Vec::with_capacity(raw_json.len());
+    unsigned.extend_from_slice(&raw_json[..pos]);
+    unsigned.extend_from_slice(replacement);
+    unsigned.extend_from_slice(&raw_json[pos + needle.len()..]);
+    let mut mac = match <Hmac<Sha256> as Mac>::new_from_slice(exporter) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    mac.update(SERVER_RESPONSE_PROOF_DOMAIN);
+    mac.update(&unsigned);
+    mac.verify_slice(&proof).is_ok()
 }
 
 fn is_false(v: &bool) -> bool {
@@ -613,13 +646,13 @@ fn main() {
             resp.protocol_version, resp.session_epoch
         ));
     }
-    let mut response_exporter = [0u8; tlsvpn::crypto::PSK_PROOF_LEN];
+    let mut response_exporter = [0u8; 32];
     tls.conn.export_keying_material(
         &mut response_exporter,
-        tlsvpn::crypto::SERVER_RESPONSE_PROOF_LABEL,
+        SERVER_RESPONSE_PROOF_LABEL,
         None,
     ).unwrap_or_else(|e| fail(&format!("export server response proof key: {}", e)));
-    if !tlsvpn::crypto::verify_server_response_proof(&resp.server_proof, &resp_data.0, &response_exporter) {
+    if !verify_server_response_proof(&resp.server_proof, &resp_data.0, &response_exporter) {
         fail("server handshake response authentication failed");
     }
     println!(
