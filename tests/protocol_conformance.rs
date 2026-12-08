@@ -639,7 +639,8 @@ fn test_handshake_req_field_names() {
 fn test_handshake_resp_field_names() {
     // Rust 端 Resp 的完整字段集合（与 Go frame.go 的 HandshakeResp 对齐）
     let full = HandshakeRespShape {
-        protocol_version: 3,
+        server_proof: "proof".into(),
+        protocol_version: 6,
         session_epoch: 1,
         success: true,
         message: "OK".into(),
