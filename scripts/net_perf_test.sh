@@ -588,10 +588,21 @@ run_group() {
   sleep 1  # let the vswitch learn MACs via first ARPs
 
   route_path_check || return 1
+  local fail_before_checks=$FAIL
   ping_check "v4 cli→gw" "$GW_V4" v4
   ping_check "v6 cli→gw" "$GW_V6" v6
   traceroute_check "v4" "$GW_V4" v4
   traceroute_check "v6" "$GW_V6" v6
+  if (( FAIL > fail_before_checks )); then
+    log "--- client TAP counters after ping/traceroute failure ---"
+    ip netns exec "$NS_CLI" ip -s link show "$TAP_CLI" 2>&1 | sed 's/^/[netperf]     /' || true
+    log "--- server TAP counters after ping/traceroute failure ---"
+    ip netns exec "$NS_SRV" ip -s link show "$TAP_SRV" 2>&1 | sed 's/^/[netperf]     /' || true
+    log "--- client log tail after ping/traceroute failure ---"
+    tail -80 "$SRV_DIR/cli.log" 2>/dev/null | sed 's/^/[netperf]     /' || true
+    log "--- server log tail after ping/traceroute failure ---"
+    tail -80 "$SRV_DIR/srv.log" 2>/dev/null | sed 's/^/[netperf]     /' || true
+  fi
   local fail_before_iperf=$FAIL
   iperf_check
   if (( FAIL > fail_before_iperf )); then
