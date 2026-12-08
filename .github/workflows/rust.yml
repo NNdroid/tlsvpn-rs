@@ -295,10 +295,10 @@ jobs:
       run: |
         for conns in 1 2 4; do
           echo "=== diagnostic Go -> Rust PERF_CONNS=$conns ==="
-          sudo -E env
-            BIN_SRV="${{ github.workspace }}/dist/tlsvpn"
-            BIN_CLI="${{ github.workspace }}/go-impl/bin/tlsvpn_linux_amd64"
-            FLAVOR_SRV=rs FLAVOR_CLI=go PERF_CONNS="$conns" IPERF_SECONDS=1
+          sudo -E env \
+            BIN_SRV="${{ github.workspace }}/dist/tlsvpn" \
+            BIN_CLI="${{ github.workspace }}/go-impl/bin/tlsvpn_linux_amd64" \
+            FLAVOR_SRV=rs FLAVOR_CLI=go PERF_CONNS="$conns" IPERF_SECONDS=1 \
             bash scripts/net_perf_test.sh || true
         done
 
