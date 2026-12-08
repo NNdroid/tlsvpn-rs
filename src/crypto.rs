@@ -47,6 +47,54 @@ pub const PSK_PROOF_LABEL: &[u8] = b"tlsvpn psk proof v1";
 /// exporter 导出长度（字节）。
 pub const PSK_PROOF_LEN: usize = 32;
 
+/// Dedicated TLS exporter label for authenticating successful HandshakeResp messages.
+pub const SERVER_RESPONSE_PROOF_LABEL: &[u8] = b"tlsvpn server response proof v1";
+
+const SERVER_RESPONSE_PROOF_DOMAIN: &[u8] = b"tlsvpn handshake response authentication v1\\x00";
+
+/// Compute HMAC-SHA256 over the exact unsigned response JSON bytes.
+pub fn server_response_proof_hex(unsigned_json: &[u8], exporter: &[u8]) -> Result<String, String> {
+    if exporter.len() != PSK_PROOF_LEN {
+        return Err(format!("invalid server response exporter length {}", exporter.len()));
+    }
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(exporter)
+        .map_err(|e| format!("initialize server response HMAC: {}", e))?;
+    mac.update(SERVER_RESPONSE_PROOF_DOMAIN);
+    mac.update(unsigned_json);
+    Ok(hex::encode(mac.finalize().into_bytes()))
+}
+
+/// Verify the proof against the exact received JSON, replacing exactly one
+/// server_proof value with an empty string before calculating the MAC.
+pub fn verify_server_response_proof(proof_hex: &str, raw_json: &[u8], exporter: &[u8]) -> bool {
+    if exporter.len() != PSK_PROOF_LEN || proof_hex.len() != 64 {
+        return false;
+    }
+    let proof = match hex::decode(proof_hex) {
+        Ok(v) if v.len() == 32 => v,
+        _ => return false,
+    };
+    let needle = format!("\\\"server_proof\\\":\\\"{}\\\"", proof_hex);
+    let replacement = b"\\\"server_proof\\\":\\\"\\\"";
+    let Some(pos) = raw_json.windows(needle.len()).position(|w| w == needle.as_bytes()) else {
+        return false;
+    };
+    if raw_json.windows(needle.len()).skip(pos + 1).any(|w| w == needle.as_bytes()) {
+        return false;
+    }
+    let mut unsigned = Vec::with_capacity(raw_json.len());
+    unsigned.extend_from_slice(&raw_json[..pos]);
+    unsigned.extend_from_slice(replacement);
+    unsigned.extend_from_slice(&raw_json[pos + needle.len()..]);
+    let mut mac = match <HmacSha256 as Mac>::new_from_slice(exporter) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    mac.update(SERVER_RESPONSE_PROOF_DOMAIN);
+    mac.update(&unsigned);
+    mac.verify_slice(&proof).is_ok()
+}
+
 /// 计算握手 PSK 证明：hex(HMAC-SHA256(key=sha256(psk), msg=exporter))。
 /// exporter 由调用方从各自 TLS 连接上导出（两端同连接同值）。
 /// 对齐 Go pskProofHex（crypto.go:368）。
