@@ -840,7 +840,10 @@ fn main() {
     // 读超时周期唤醒阻塞读：probe 等待数据帧（服务端单客户端模式不回显）期间
     // 仍能每轮发送 keepalive，避免服务端读超时判死（对齐 Go probe 行为）。
     // 仅在握手完成后设置，避免中断握手读。
-    let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(500)));
+    tls.sock
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap_or_else(|e| fail(&format!("set probe socket read timeout: {}", e)));
+    println!("READ: socket timeout configured to 500ms");
     let deadline = Instant::now() + Duration::from_secs(timeout_sec);
     let mut got_frames = 0usize;
     let mut got_parity = 0usize;
@@ -889,6 +892,7 @@ fn main() {
                 if Instant::now() > deadline {
                     break;
                 }
+                println!("RX: read timeout; checking keepalive timer");
             }
             Err(e) => fail(&format!("read loop: {}", e)),
         }
