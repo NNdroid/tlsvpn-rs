@@ -841,9 +841,8 @@ fn main() {
     // 仍能每轮发送 keepalive，避免服务端读超时判死（对齐 Go probe 行为）。
     // 仅在握手完成后设置，避免中断握手读。
     tls.sock
-        .set_read_timeout(Some(Duration::from_millis(500)))
-        .unwrap_or_else(|e| fail(&format!("set probe socket read timeout: {}", e)));
-    println!("READ: socket timeout configured to 500ms");
+        .set_nonblocking(true)
+        .unwrap_or_else(|e| fail(&format!("set probe socket nonblocking: {}", e)));
     let deadline = Instant::now() + Duration::from_secs(timeout_sec);
     let mut got_frames = 0usize;
     let mut got_parity = 0usize;
@@ -892,7 +891,6 @@ fn main() {
                 if Instant::now() > deadline {
                     break;
                 }
-                println!("RX: read timeout; checking keepalive timer");
             }
             Err(e) => fail(&format!("read loop: {}", e)),
         }
@@ -901,9 +899,15 @@ fn main() {
             append_padded_frame(&mut kb, 0, &[], None);
             tls.write_all(&kb)
                 .unwrap_or_else(|e| fail(&format!("write keepalive: {}", e)));
-            tls.flush()
-                .unwrap_or_else(|e| fail(&format!("flush keepalive: {}", e)));
-            println!("TX: keepalive");
+            loop {
+                match tls.flush() {
+                    Ok(()) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => fail(&format!("flush keepalive: {}", e)),
+                }
+            }
             last_keepalive = Instant::now();
         }
     }
