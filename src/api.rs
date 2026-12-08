@@ -1953,6 +1953,7 @@ mod tests {
     }
 
     #[test]
+    // Deliberately reject v5 payloads; there is no rolling-upgrade fallback.
     fn handshake_response_requires_protocol_v6_server_proof() {
         // v5 response shape has no server_proof and is intentionally rejected.
         let v5_wire = r#"{"protocol_version":5,"success":true,"message":"OK","client_id":"c","ipv4":"10.0.0.2/24","ipv6":"fd00::2/80"}"#;
