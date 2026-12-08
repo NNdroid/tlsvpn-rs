@@ -607,11 +607,20 @@ fn main() {
     if !resp.success {
         fail(&format!("handshake rejected: {}", resp.message));
     }
-    if resp.protocol_version != Some(5) || resp.session_epoch.unwrap_or(0) == 0 {
+    if resp.protocol_version != Some(6) || resp.session_epoch.unwrap_or(0) == 0 {
         fail(&format!(
-            "server lacks protocol-v5 key epochs: version={:?} epoch={:?}",
+            "server lacks protocol-v6 authenticated key epochs: version={:?} epoch={:?}",
             resp.protocol_version, resp.session_epoch
         ));
+    }
+    let mut response_exporter = [0u8; tlsvpn::crypto::PSK_PROOF_LEN];
+    tls.conn.export_keying_material(
+        &mut response_exporter,
+        tlsvpn::crypto::SERVER_RESPONSE_PROOF_LABEL,
+        None,
+    ).unwrap_or_else(|e| fail(&format!("export server response proof key: {}", e)));
+    if !tlsvpn::crypto::verify_server_response_proof(&resp.server_proof, &resp_data.0, &response_exporter) {
+        fail("server handshake response authentication failed");
     }
     println!(
         "RESP: success={} enc_algo={:?} enc_salt={} enc_salt2={} fec_group={:?} session={:?} ipv4={}",
