@@ -70,9 +70,10 @@ jobs:
         TLSVPN_GOLDEN: "testdata/protocol_golden.json"
       run: |
         # Go main is the protocol-v3 source paired with Rust main.
-        curl -fsSL -o testdata/protocol_golden.json \
-          "https://raw.githubusercontent.com/NNdroid/tlsvpn/${{ steps.go-source-ref.outputs.ref }}/testdata/protocol_golden.json" \
-          || echo "golden vector fetch failed — running without cross-check"
+        curl --fail --show-error --silent --location --retry 5 \
+          -o testdata/protocol_golden.json \
+          "https://raw.githubusercontent.com/NNdroid/tlsvpn/${{ steps.go-source-ref.outputs.ref }}/testdata/protocol_golden.json"
+        test -s testdata/protocol_golden.json
         cargo test --verbose --test protocol_conformance
 
     - name: Benchmark Protocol
