@@ -3274,14 +3274,14 @@ fn handle_handshake(
         SERVER_RESPONSE_PROOF_LABEL,
         None,
     ) {
-        error!("[{}] failed to export TLS keying material for server response proof: {}", client_id, e);
+        error!("[{}] failed to export TLS keying material for server response proof: {}", resp.client_id, e);
         return HandshakeOutcome::Close;
     }
     let unsigned_resp_json = serde_json::to_vec(&resp).unwrap();
     resp.server_proof = match server_response_proof_hex(&unsigned_resp_json, &response_exporter) {
         Ok(proof) => proof,
         Err(e) => {
-            error!("[{}] failed to authenticate handshake response: {}", client_id, e);
+            error!("[{}] failed to authenticate handshake response: {}", resp.client_id, e);
             return HandshakeOutcome::Close;
         }
     };
