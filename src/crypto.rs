@@ -66,7 +66,7 @@ pub fn server_response_proof_hex(unsigned_json: &[u8], exporter: &[u8]) -> Resul
 
 /// Skip JSON whitespace at the current cursor.
 fn skip_json_ws(raw: &[u8], cursor: &mut usize) {
-    while *cursor < raw.len() && matches!(raw[*cursor], b' ' | b'\\n' | b'\\r' | b'\\t') {
+    while *cursor < raw.len() && matches!(raw[*cursor], b' ' | b'\n' | b'\r' | b'\t') {
         *cursor += 1;
     }
 }
@@ -82,7 +82,7 @@ fn parse_json_string(raw: &[u8], start: usize) -> Option<(String, usize)> {
         let byte = raw[cursor];
         if escaped {
             escaped = false;
-        } else if byte == b'\\\\' {
+        } else if byte == b'\\' {
             escaped = true;
         } else if byte == b'"' {
             let end = cursor + 1;
@@ -155,7 +155,7 @@ fn parse_json_value_end(raw: &[u8], start: usize) -> Option<usize> {
         _ => {
             let value_start = cursor;
             while cursor < raw.len()
-                && !matches!(raw[cursor], b',' | b']' | b'}' | b' ' | b'\\n' | b'\\r' | b'\\t')
+                && !matches!(raw[cursor], b',' | b']' | b'}' | b' ' | b'\n' | b'\r' | b'\t')
             {
                 cursor += 1;
             }
