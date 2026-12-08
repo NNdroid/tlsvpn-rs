@@ -213,7 +213,7 @@ Current v3 kinds:
 0x02  FEC_MODE
 ```
 
-No other kind is valid in protocol v3. Unknown kinds are protocol errors.
+No other kind is valid in protocol v6. Unknown kinds are protocol errors.
 
 An empty `seq=0` payload is KEEPALIVE and has no `control_kind` byte.
 
@@ -443,7 +443,7 @@ A single physical connection failure may cause the corresponding connection hand
 
 At minimum, these are protocol errors in v3:
 
-- `protocol_version != 3`;
+- `protocol_version != 6`;
 - unknown non-empty post-handshake `control_kind`;
 - malformed FEC_MODE payload, non-zero reserved flags, zero generation or invalid boundary;
 - malformed FEC_PARITY descriptor;
@@ -457,7 +457,7 @@ Protocol errors MUST terminate the affected physical connection rather than rein
 
 ## 17. Cross-language conformance
 
-`testdata/protocol_golden.json` in the Go repository is the machine-readable deterministic wire contract. It MUST carry `version: 3` and be regenerated whenever a deliberate v3 wire change is made.
+`testdata/protocol_golden.json` in the Go repository is the machine-readable deterministic wire contract. It MUST carry `version: 6` and be regenerated whenever a deliberate v3 wire change is made.
 
 Go and Rust implementations MUST validate the same golden vectors for:
 
@@ -470,4 +470,4 @@ Go and Rust implementations MUST validate the same golden vectors for:
 
 An implementation is not v3-compatible until it implements this contract exactly. No v2 compatibility shim is part of v3.
 
-Any future deliberate wire-incompatible semantic change MUST increment the application protocol version rather than adding ambiguous fallback behavior to v3.
+Any future deliberate wire-incompatible semantic change MUST increment the application protocol version rather than adding ambiguous fallback behavior to v6.
