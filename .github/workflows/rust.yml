@@ -285,6 +285,23 @@ jobs:
         test "${{ steps.netperf_go_rs.outcome }}" = success
         test "${{ steps.netperf_go_go.outcome }}" = success
 
+    # The 4-path matrix is the release gate. If Go -> Rust fails, collect a
+    # connection-count control at 1/2/4 paths with short throughput samples.
+    # This distinguishes a single-path interoperability defect from a
+    # multipath ordering/scheduling regression without masking the gate above.
+    - name: Diagnose Go client to Rust server by connection count
+      if: always() && steps.netperf_rs_go.outcome != 'success'
+      continue-on-error: true
+      run: |
+        for conns in 1 2 4; do
+          echo "=== diagnostic Go -> Rust PERF_CONNS=$conns ==="
+          sudo -E env
+            BIN_SRV="${{ github.workspace }}/dist/tlsvpn"
+            BIN_CLI="${{ github.workspace }}/go-impl/bin/tlsvpn_linux_amd64"
+            FLAVOR_SRV=rs FLAVOR_CLI=go PERF_CONNS="$conns" IPERF_SECONDS=1
+            bash scripts/net_perf_test.sh || true
+        done
+
     - name: Single-path RX real-TAP before/after batch sweep
       run: |
         sudo -E env RS_BIN="${{ github.workspace }}/dist/tlsvpn" \
