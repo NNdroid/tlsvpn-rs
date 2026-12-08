@@ -95,9 +95,6 @@ pub fn verify_server_response_proof(proof_hex: &str, raw_json: &[u8], exporter: 
     mac.verify_slice(&proof).is_ok()
 }
 
-/// 计算握手 PSK 证明：hex(HMAC-SHA256(key=sha256(psk), msg=exporter))。
-/// exporter 由调用方从各自 TLS 连接上导出（两端同连接同值）。
-/// 对齐 Go pskProofHex（crypto.go:368）。
 #[cfg(test)]
 mod server_response_proof_tests {
     use super::*;
@@ -128,6 +125,9 @@ mod server_response_proof_tests {
     }
 }
 
+/// 计算握手 PSK 证明：hex(HMAC-SHA256(key=sha256(psk), msg=exporter))。
+/// exporter 由调用方从各自 TLS 连接上导出（两端同连接同值）。
+/// 对齐 Go pskProofHex（crypto.go:368）。
 pub fn psk_proof(psk: &str, exporter: &[u8]) -> String {
     let mut mac =
         <HmacSha256 as Mac>::new_from_slice(&psk_key(psk)).expect("HMAC accepts any key length");
