@@ -98,6 +98,36 @@ pub fn verify_server_response_proof(proof_hex: &str, raw_json: &[u8], exporter: 
 /// 计算握手 PSK 证明：hex(HMAC-SHA256(key=sha256(psk), msg=exporter))。
 /// exporter 由调用方从各自 TLS 连接上导出（两端同连接同值）。
 /// 对齐 Go pskProofHex（crypto.go:368）。
+#[cfg(test)]
+mod server_response_proof_tests {
+    use super::*;
+
+    #[test]
+    fn response_proof_binds_exact_wire_json_and_exporter() {
+        let exporter = [0x42u8; PSK_PROOF_LEN];
+        let unsigned = br#"{"server_proof":"","protocol_version":6,"success":true,"ipv4":"10.0.0.2"}"#;
+        let proof = server_response_proof_hex(unsigned, &exporter).unwrap();
+        let raw = format!(
+            r#"{{"server_proof":"{}","protocol_version":6,"success":true,"ipv4":"10.0.0.2"}}"#,
+            proof
+        );
+        assert!(verify_server_response_proof(&proof, raw.as_bytes(), &exporter));
+
+        let tampered = raw.replace("10.0.0.2", "10.0.0.99");
+        assert!(!verify_server_response_proof(&proof, tampered.as_bytes(), &exporter));
+
+        let mut wrong_exporter = exporter;
+        wrong_exporter[0] ^= 0xff;
+        assert!(!verify_server_response_proof(&proof, raw.as_bytes(), &wrong_exporter));
+
+        let duplicate = raw.replace(
+            r#""server_proof":"#,
+            r#""server_proof":"duplicate","server_proof":"#,
+        );
+        assert!(!verify_server_response_proof(&proof, duplicate.as_bytes(), &exporter));
+    }
+}
+
 pub fn psk_proof(psk: &str, exporter: &[u8]) -> String {
     let mut mac =
         <HmacSha256 as Mac>::new_from_slice(&psk_key(psk)).expect("HMAC accepts any key length");
