@@ -180,7 +180,7 @@ for (const lang of ['zh-CN', 'zh-TW', 'en', 'de', 'fr', 'ja']) {
   if (!state.framevizCard) failures.push(`[${lang}] frame visualizer did not render`);
   const diagnosticsState=await page.evaluate(()=>({cards:document.querySelectorAll('.diagnostic-card').length,
     sampled:document.getElementById('diag-throughput')?.diagPlot?.first,title:document.getElementById('diag-title')?.textContent}));
-  if(diagnosticsState.cards!==6||diagnosticsState.sampled!==1700000000000||!diagnosticsState.title)
+  if(diagnosticsState.cards!==7||diagnosticsState.sampled!==1700000000000||!diagnosticsState.title)
     failures.push('['+lang+'] diagnostic charts did not receive SSE history: '+JSON.stringify(diagnosticsState));
   await page.evaluate(()=>{document.getElementById('pane-conns').style.display='block';renderConnsTable(lastStats,false);});
   await page.locator('[data-tcp-id="a"]').click();
