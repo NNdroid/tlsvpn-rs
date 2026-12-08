@@ -69,7 +69,7 @@ struct HandshakeResp {
 }
 
 const SERVER_RESPONSE_PROOF_LABEL: &[u8] = b"tlsvpn server response proof v1";
-const SERVER_RESPONSE_PROOF_DOMAIN: &[u8] = b"tlsvpn handshake response authentication v1\\x00";
+const SERVER_RESPONSE_PROOF_DOMAIN: &[u8] = b"tlsvpn handshake response authentication v1\x00";
 
 fn verify_server_response_proof(proof_hex: &str, raw_json: &[u8], exporter: &[u8]) -> bool {
     if exporter.len() != 32 || proof_hex.len() != 64 {
@@ -79,8 +79,8 @@ fn verify_server_response_proof(proof_hex: &str, raw_json: &[u8], exporter: &[u8
         Ok(v) if v.len() == 32 => v,
         _ => return false,
     };
-    let needle = format!("\\\"server_proof\\\":\\\"{}\\\"", proof_hex);
-    let replacement = b"\\\"server_proof\\\":\\\"\\\"";
+    let needle = format!("\"server_proof\":\"{}\"", proof_hex);
+    let replacement = b"\"server_proof\":\"\"";
     let Some(pos) = raw_json.windows(needle.len()).position(|w| w == needle.as_bytes()) else {
         return false;
     };
