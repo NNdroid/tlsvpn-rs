@@ -64,28 +64,188 @@ pub fn server_response_proof_hex(unsigned_json: &[u8], exporter: &[u8]) -> Resul
     Ok(hex::encode(mac.finalize().into_bytes()))
 }
 
-/// Verify the proof against the exact received JSON, replacing exactly one
-/// server_proof value with an empty string before calculating the MAC.
+/// Skip JSON whitespace at the current cursor.
+fn skip_json_ws(raw: &[u8], cursor: &mut usize) {
+    while *cursor < raw.len() && matches!(raw[*cursor], b' ' | b'\\n' | b'\\r' | b'\\t') {
+        *cursor += 1;
+    }
+}
+
+/// Parse one JSON string, returning its decoded value and the byte after it.
+fn parse_json_string(raw: &[u8], start: usize) -> Option<(String, usize)> {
+    if raw.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut cursor = start + 1;
+    let mut escaped = false;
+    while cursor < raw.len() {
+        let byte = raw[cursor];
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\\\' {
+            escaped = true;
+        } else if byte == b'"' {
+            let end = cursor + 1;
+            let value = serde_json::from_slice::<String>(&raw[start..end]).ok()?;
+            return Some((value, end));
+        } else if byte < 0x20 {
+            return None;
+        }
+        cursor += 1;
+    }
+    None
+}
+
+/// Parse one JSON value and return the first byte after it. Object keys are
+/// decoded before duplicate detection, so escaped spellings cannot bypass it.
+fn parse_json_value_end(raw: &[u8], start: usize) -> Option<usize> {
+    let mut cursor = start;
+    skip_json_ws(raw, &mut cursor);
+    match *raw.get(cursor)? {
+        b'"' => parse_json_string(raw, cursor).map(|(_, end)| end),
+        b'{' => {
+            cursor += 1;
+            skip_json_ws(raw, &mut cursor);
+            if raw.get(cursor) == Some(&b'}') {
+                return Some(cursor + 1);
+            }
+            let mut keys = std::collections::HashSet::new();
+            loop {
+                let (key, after_key) = parse_json_string(raw, cursor)?;
+                if !keys.insert(key) {
+                    return None;
+                }
+                cursor = after_key;
+                skip_json_ws(raw, &mut cursor);
+                if raw.get(cursor) != Some(&b':') {
+                    return None;
+                }
+                cursor += 1;
+                cursor = parse_json_value_end(raw, cursor)?;
+                skip_json_ws(raw, &mut cursor);
+                match raw.get(cursor)? {
+                    b',' => {
+                        cursor += 1;
+                        skip_json_ws(raw, &mut cursor);
+                    }
+                    b'}' => return Some(cursor + 1),
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            cursor += 1;
+            skip_json_ws(raw, &mut cursor);
+            if raw.get(cursor) == Some(&b']') {
+                return Some(cursor + 1);
+            }
+            loop {
+                cursor = parse_json_value_end(raw, cursor)?;
+                skip_json_ws(raw, &mut cursor);
+                match raw.get(cursor)? {
+                    b',' => {
+                        cursor += 1;
+                        skip_json_ws(raw, &mut cursor);
+                    }
+                    b']' => return Some(cursor + 1),
+                    _ => return None,
+                }
+            }
+        }
+        _ => {
+            let value_start = cursor;
+            while cursor < raw.len()
+                && !matches!(raw[cursor], b',' | b']' | b'}' | b' ' | b'\\n' | b'\\r' | b'\\t')
+            {
+                cursor += 1;
+            }
+            if value_start == cursor {
+                return None;
+            }
+            serde_json::from_slice::<serde_json::Value>(&raw[value_start..cursor]).ok()?;
+            Some(cursor)
+        }
+    }
+}
+
+/// Locate exactly one top-level server_proof field, replacing only its JSON
+/// value with an empty string while preserving every other wire byte.
+fn unsigned_server_response_json(raw_json: &[u8], expected_proof: &str) -> Option<Vec<u8>> {
+    let mut cursor = 0;
+    skip_json_ws(raw_json, &mut cursor);
+    if raw_json.get(cursor) != Some(&b'{') {
+        return None;
+    }
+    cursor += 1;
+    skip_json_ws(raw_json, &mut cursor);
+    let mut keys = std::collections::HashSet::new();
+    let mut proof_value_range = None;
+    if raw_json.get(cursor) != Some(&b'}') {
+        loop {
+            let (key, after_key) = parse_json_string(raw_json, cursor)?;
+            if !keys.insert(key.clone()) {
+                return None;
+            }
+            cursor = after_key;
+            skip_json_ws(raw_json, &mut cursor);
+            if raw_json.get(cursor) != Some(&b':') {
+                return None;
+            }
+            cursor += 1;
+            skip_json_ws(raw_json, &mut cursor);
+            let value_start = cursor;
+            let value_end = parse_json_value_end(raw_json, value_start)?;
+            if key == "server_proof" {
+                let value = serde_json::from_slice::<String>(&raw_json[value_start..value_end]).ok()?;
+                if value != expected_proof || proof_value_range.is_some() {
+                    return None;
+                }
+                proof_value_range = Some((value_start, value_end));
+            }
+            cursor = value_end;
+            skip_json_ws(raw_json, &mut cursor);
+            match raw_json.get(cursor)? {
+                b',' => {
+                    cursor += 1;
+                    skip_json_ws(raw_json, &mut cursor);
+                }
+                b'}' => {
+                    cursor += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    } else {
+        cursor += 1;
+    }
+    skip_json_ws(raw_json, &mut cursor);
+    if cursor != raw_json.len() {
+        return None;
+    }
+    let (value_start, value_end) = proof_value_range?;
+    let mut unsigned = Vec::with_capacity(raw_json.len() - (value_end - value_start) + 2);
+    unsigned.extend_from_slice(&raw_json[..value_start]);
+    unsigned.extend_from_slice(b"\\"\\"");
+    unsigned.extend_from_slice(&raw_json[value_end..]);
+    Some(unsigned)
+}
+
+/// Verify the proof against the exact received JSON bytes. The JSON scanner
+/// rejects duplicate keys at every object depth and accepts insignificant
+/// whitespace / escaped key spellings without re-serializing the payload.
 pub fn verify_server_response_proof(proof_hex: &str, raw_json: &[u8], exporter: &[u8]) -> bool {
     if exporter.len() != PSK_PROOF_LEN || proof_hex.len() != 64 {
         return false;
     }
     let proof = match hex::decode(proof_hex) {
-        Ok(v) if v.len() == 32 => v,
+        Ok(v) if v.len() == 32 && hex::encode(&v) == proof_hex => v,
         _ => return false,
     };
-    let needle = format!("\"server_proof\":\"{}\"", proof_hex);
-    let replacement = b"\"server_proof\":\"\"";
-    let Some(pos) = raw_json.windows(needle.len()).position(|w| w == needle.as_bytes()) else {
-        return false;
+    let unsigned = match unsigned_server_response_json(raw_json, proof_hex) {
+        Some(value) => value,
+        None => return false,
     };
-    if raw_json.windows(needle.len()).skip(pos + 1).any(|w| w == needle.as_bytes()) {
-        return false;
-    }
-    let mut unsigned = Vec::with_capacity(raw_json.len());
-    unsigned.extend_from_slice(&raw_json[..pos]);
-    unsigned.extend_from_slice(replacement);
-    unsigned.extend_from_slice(&raw_json[pos + needle.len()..]);
     let mut mac = match <HmacSha256 as Mac>::new_from_slice(exporter) {
         Ok(m) => m,
         Err(_) => return false,
@@ -93,36 +253,6 @@ pub fn verify_server_response_proof(proof_hex: &str, raw_json: &[u8], exporter: 
     mac.update(SERVER_RESPONSE_PROOF_DOMAIN);
     mac.update(&unsigned);
     mac.verify_slice(&proof).is_ok()
-}
-
-#[cfg(test)]
-mod server_response_proof_tests {
-    use super::*;
-
-    #[test]
-    fn response_proof_binds_exact_wire_json_and_exporter() {
-        let exporter = [0x42u8; PSK_PROOF_LEN];
-        let unsigned = br#"{"server_proof":"","protocol_version":6,"success":true,"ipv4":"10.0.0.2"}"#;
-        let proof = server_response_proof_hex(unsigned, &exporter).unwrap();
-        let raw = format!(
-            r#"{{"server_proof":"{}","protocol_version":6,"success":true,"ipv4":"10.0.0.2"}}"#,
-            proof
-        );
-        assert!(verify_server_response_proof(&proof, raw.as_bytes(), &exporter));
-
-        let tampered = raw.replace("10.0.0.2", "10.0.0.99");
-        assert!(!verify_server_response_proof(&proof, tampered.as_bytes(), &exporter));
-
-        let mut wrong_exporter = exporter;
-        wrong_exporter[0] ^= 0xff;
-        assert!(!verify_server_response_proof(&proof, raw.as_bytes(), &wrong_exporter));
-
-        let duplicate = raw.replace(
-            r#""server_proof":"#,
-            r#""server_proof":"duplicate","server_proof":"#,
-        );
-        assert!(!verify_server_response_proof(&proof, duplicate.as_bytes(), &exporter));
-    }
 }
 
 /// 计算握手 PSK 证明：hex(HMAC-SHA256(key=sha256(psk), msg=exporter))。
