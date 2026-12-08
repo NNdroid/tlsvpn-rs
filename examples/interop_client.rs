@@ -891,7 +891,9 @@ fn main() {
         if last_keepalive.elapsed() > Duration::from_secs(2) {
             let mut kb = Vec::new();
             append_padded_frame(&mut kb, 0, &[], None);
-            tls.write_all(&kb).ok();
+            tls.write_all(&kb)
+                .unwrap_or_else(|e| fail(&format!("write keepalive: {}", e)));
+            println!("TX: keepalive");
             last_keepalive = Instant::now();
         }
     }
