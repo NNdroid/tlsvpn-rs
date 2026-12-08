@@ -629,6 +629,8 @@ fn main() {
     append_padded_frame(&mut out, 0, &req_json, None);
     tls.write_all(&out)
         .unwrap_or_else(|e| fail(&format!("write req: {}", e)));
+    tls.flush()
+        .unwrap_or_else(|e| fail(&format!("flush req: {}", e)));
 
     let mut scanner = ProbeScanner::new();
     let resp_data = scanner
@@ -711,6 +713,8 @@ fn main() {
                 append_padded_frame(&mut fb, (i + 1) as u32, &payload, ic_tx.as_ref());
                 tls.write_all(&fb)
                     .unwrap_or_else(|e| fail(&format!("write data: {}", e)));
+                tls.flush()
+                    .unwrap_or_else(|e| fail(&format!("flush data: {}", e)));
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
@@ -893,6 +897,8 @@ fn main() {
             append_padded_frame(&mut kb, 0, &[], None);
             tls.write_all(&kb)
                 .unwrap_or_else(|e| fail(&format!("write keepalive: {}", e)));
+            tls.flush()
+                .unwrap_or_else(|e| fail(&format!("flush keepalive: {}", e)));
             println!("TX: keepalive");
             last_keepalive = Instant::now();
         }
