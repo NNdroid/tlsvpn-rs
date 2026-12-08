@@ -250,17 +250,25 @@ route_path_check() {
 # ---------------------------------------------------------------------------
 ping_check() {
   local label="$1" target="$2" v6="$3"
-  local out loss avg
+  local warmup out loss avg
+  # A fresh TAP route can need a short neighbor/queue warm-up. Keep it
+  # separate from the measured sample and retain its output for diagnostics.
   if [[ "$v6" == "v6" ]]; then
-    out=$(ip netns exec "$NS_CLI" ping -6 -c 10 -i 0.2 -W 1 "$target" 2>&1) || true
+    warmup=$(ip netns exec "$NS_CLI" ping -6 -n -c 2 -i 0.2 -W 1 "$target" 2>&1) || true
+    out=$(ip netns exec "$NS_CLI" ping -6 -n -c 10 -i 0.2 -W 1 "$target" 2>&1) || true
   else
-    out=$(ip netns exec "$NS_CLI" ping -c 10 -i 0.2 -W 1 "$target" 2>&1) || true
+    warmup=$(ip netns exec "$NS_CLI" ping -n -c 2 -i 0.2 -W 1 "$target" 2>&1) || true
+    out=$(ip netns exec "$NS_CLI" ping -n -c 10 -i 0.2 -W 1 "$target" 2>&1) || true
   fi
   loss=$(echo "$out" | grep -oE '[0-9]+(\.[0-9]+)?% packet loss' | grep -oE '^[0-9]+(\.[0-9]+)?')
   avg=$(echo "$out" | grep -oE '= [0-9.]+/[0-9.]+/[0-9.]+' | head -1 | cut -d/ -f2)
   if [[ "${loss:-100}" == "0" || "${loss:-100}" == "0.0" ]]; then
-    ok "ping $label ($target): 0% loss, avg ${avg:-?} ms"
+    ok "ping $label ($target): 0% loss, avg ${avg:-?} ms (2-packet warm-up)"
   else
+    log "ping $label warm-up output:"
+    echo "$warmup" | sed 's/^/[netperf]     /'
+    log "ping $label measured output:"
+    echo "$out" | sed 's/^/[netperf]     /'
     fail "ping $label ($target): loss ${loss:-?}%"
   fi
 }
@@ -282,7 +290,9 @@ traceroute_check() {
   fi
   log "traceroute $label:"
   echo "$out" | sed 's/^/[netperf]     /'
-  if echo "$out" | grep -q "$target"; then
+  # Do not match the destination in traceroute's first-line header.
+  # Only a numbered hop whose address field equals the target is a response.
+  if echo "$out" | awk -v target="$target" '$1 ~ /^[0-9]+$/ && $2 == target { found=1 } END { exit !found }'; then
     ok "traceroute $label: gateway answered through the tunnel"
   else
     fail "traceroute $label: gateway did not answer"
