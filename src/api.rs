@@ -1953,35 +1953,28 @@ mod tests {
     }
 
     #[test]
-    fn handshake_tls_rolling_upgrade_is_bidirectionally_compatible() {
-        // old writer -> new reader
-        let old_wire = r#"{"success":true,"message":"OK","client_id":"c","ipv4":"10.0.0.2/24","ipv6":"fd00::2/80"}"#;
-        let current: HandshakeResp = serde_json::from_str(old_wire).unwrap();
-        assert!(current.tls.is_none());
+    fn handshake_response_requires_protocol_v6_server_proof() {
+        // v5 response shape has no server_proof and is intentionally rejected.
+        let v5_wire = r#"{"protocol_version":5,"success":true,"message":"OK","client_id":"c","ipv4":"10.0.0.2/24","ipv6":"fd00::2/80"}"#;
+        assert!(
+            serde_json::from_str::<HandshakeResp>(v5_wire).is_err(),
+            "a response without the mandatory v6 server_proof must be rejected"
+        );
 
-        // new writer -> old reader：serde 默认忽略未知字段，不完整客户端继续读取核心字段。
-        #[derive(serde::Deserialize)]
-        struct LegacyHandshakeResp {
-            success: bool,
-            client_id: String,
-        }
-        let new_wire = serde_json::to_string(&HandshakeResp {
+        let v6 = HandshakeResp {
+            server_proof: "ab".repeat(32),
+            protocol_version: crate::protocol::PROTOCOL_VERSION,
             success: true,
             message: "OK".into(),
             client_id: "c".into(),
             ipv4: "10.0.0.2/24".into(),
             ipv6: "fd00::2/80".into(),
-            tls: Some(TLSHandshakeInfo {
-                fingerprint_kind: TLS_CLIENT_HELLO_FINGERPRINT_KIND.into(),
-                fingerprint_sha256: "a".repeat(64),
-                ..Default::default()
-            }),
             ..Default::default()
-        })
-        .unwrap();
-        let legacy: LegacyHandshakeResp = serde_json::from_str(&new_wire).unwrap();
-        assert!(legacy.success);
-        assert_eq!(legacy.client_id, "c");
+        };
+        let wire = serde_json::to_string(&v6).unwrap();
+        let decoded: HandshakeResp = serde_json::from_str(&wire).unwrap();
+        assert_eq!(decoded.server_proof, v6.server_proof);
+        assert_eq!(decoded.protocol_version, crate::protocol::PROTOCOL_VERSION);
     }
 
     struct StubProvider;
