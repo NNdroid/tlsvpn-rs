@@ -385,6 +385,25 @@ impl ProbeScanner {
     }
 }
 
+fn write_all_nonblocking<W: Write>(writer: &mut W, mut data: &[u8]) -> std::io::Result<()> {
+    while !data.is_empty() {
+        match writer.write(data) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "TLS writer made no progress",
+                ));
+            }
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let mut addr = String::from("127.0.0.1:4400");
     let mut psk = String::from("e2e_secret");
@@ -898,7 +917,7 @@ fn main() {
         if last_keepalive.elapsed() > Duration::from_secs(2) {
             let mut kb = Vec::new();
             append_padded_frame(&mut kb, 0, &[], None);
-            tls.write_all(&kb)
+            write_all_nonblocking(&mut tls, &kb)
                 .unwrap_or_else(|e| fail(&format!("write keepalive: {}", e)));
             loop {
                 match tls.flush() {
