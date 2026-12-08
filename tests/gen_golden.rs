@@ -150,7 +150,7 @@ fn generate_golden_vectors() {
             "brutal_groups","brutal_total_rx","brutal_total_tx","client_id","enc_algo",
             "enc_salt","enc_salt2","encrypt","fec",
             "fec_group","gw_v4","gw_v6","ipv4","ipv6","message","padding","protocol_version",
-            "session_epoch","session_id","session_token","success"
+            "server_proof","session_epoch","session_id","session_token","success"
         ],
     });
 
