@@ -226,7 +226,7 @@ fn unsigned_server_response_json(raw_json: &[u8], expected_proof: &str) -> Optio
     let (value_start, value_end) = proof_value_range?;
     let mut unsigned = Vec::with_capacity(raw_json.len() - (value_end - value_start) + 2);
     unsigned.extend_from_slice(&raw_json[..value_start]);
-    unsigned.extend_from_slice(b"\\"\\"");
+    unsigned.extend_from_slice(b"\"\"");
     unsigned.extend_from_slice(&raw_json[value_end..]);
     Some(unsigned)
 }
