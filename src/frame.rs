@@ -87,8 +87,9 @@ pub const STREAM_PAD_RATIO_PERCENT: usize = 10;
 pub const STREAM_PAD_ABSOLUTE_LIMIT: usize = 512;
 
 /// Data-plane aggregation primitive: append one TLSVPN frame with zero
-/// per-frame cover padding. The final frame in the TLS plaintext batch receives
-/// all cover bytes after multiple frames have naturally packed together.
+/// per-frame cover padding. Batch cover bytes are emitted as a separate seq=0
+/// control frame after aggregation, so encrypted frame AAD and stream boundaries
+/// remain immutable.
 pub fn append_unpadded_frame(
     buf: &mut Vec<u8>,
     seq: u32,
