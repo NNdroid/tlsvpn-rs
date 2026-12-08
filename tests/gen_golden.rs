@@ -137,7 +137,7 @@ fn generate_golden_vectors() {
     }
 
     let out = json!({
-        "version": 1,
+        "version": 6,
         "psk_hashes": psk_hashes,
         "gcm_domain_vectors": gcm_domain_vectors,
         "frame_headers": frame_headers,
