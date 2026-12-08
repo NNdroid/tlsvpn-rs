@@ -50,11 +50,20 @@ jobs:
       with:
         go-version: 'stable'
 
+    - name: Resolve matching Go source ref
+      id: go-source-ref
+      run: |
+        ref=main
+        if [ -n "${GITHUB_HEAD_REF:-}" ] && git ls-remote --exit-code https://github.com/NNdroid/tlsvpn.git "refs/heads/${GITHUB_HEAD_REF}" >/dev/null 2>&1; then
+          ref="$GITHUB_HEAD_REF"
+        fi
+        echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
     - name: Checkout Go implementation
       uses: actions/checkout@v4
       with:
         repository: NNdroid/tlsvpn
-        ref: main
+        ref: ${{ steps.go-source-ref.outputs.ref }}
         path: go-impl
 
     - name: Build Rust implementation and probe
