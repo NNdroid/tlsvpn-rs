@@ -607,7 +607,7 @@ fn main() {
     let client_id =
         uuid::Uuid::new_v5(&ns, format!("{}{}", mac.to_lowercase(), psk).as_bytes()).to_string();
     let req = HandshakeReq {
-        protocol_version: 5,
+        protocol_version: 6,
         client_instance: "interop-probe-instance-00000001".into(),
         conn_id: uuid::Uuid::new_v4().to_string(),
         client_id: client_id.clone(),
