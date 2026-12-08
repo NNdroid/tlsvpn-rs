@@ -78,7 +78,6 @@ The client sends a JSON object with these fields:
 | Field | Type | Meaning |
 |---|---|---|
 | `protocol_version` | integer | MUST equal `6`. |
-| `server_proof` | string | Mandatory 32-byte HMAC-SHA256 over the exact response JSON with this field empty. |
 | `client_instance` | string | Process-instance identity; a changed instance establishes a new session epoch. |
 | `conn_id` | string | Diagnostic UUID identifying one physical connection. |
 | `client_id` | string | Stable logical client UUID derived from authenticated identity inputs. |
@@ -107,6 +106,7 @@ A successful response contains:
 
 | Field | Type | Meaning |
 |---|---|---|
+| `server_proof` | string | Mandatory 32-byte HMAC-SHA256 over the exact response JSON with this field empty. |
 | `protocol_version` | integer | MUST equal `6`. |
 | `session_epoch` | integer | Logical key/sequence epoch. |
 | `success` | bool | Handshake result. |
