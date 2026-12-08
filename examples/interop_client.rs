@@ -369,7 +369,7 @@ impl ProbeScanner {
                 return Ok(None);
             }
             match reader.read(&mut tmp) {
-                Ok(0) => return Ok(None),
+                Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "peer closed TLS stream")),
                 Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
                 // 读超时周期唤醒：返回 Ok(None) 让主循环发一次 keepalive 再重试，
                 // 否则 probe 阻塞在数据帧等待中无法保活，服务端读超时会判死。
@@ -891,6 +891,7 @@ fn main() {
                 if Instant::now() > deadline {
                     break;
                 }
+                std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => fail(&format!("read loop: {}", e)),
         }
