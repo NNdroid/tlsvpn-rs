@@ -547,38 +547,54 @@ mod tests {
     }
 
     #[test]
-    fn stream_padding_skips_wasteful_single_mtu_batch() {
+    fn stream_padding_uses_standalone_control_frame_and_preserves_aead() {
         let _g = crate::crypto::PAD_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let prev = crate::crypto::pad_mode_name();
         let _ = crate::crypto::set_pad_mode("bucket");
-        let mut buf = Vec::new();
-        let last = append_unpadded_frame(&mut buf, 1, &vec![0u8; 1500], None);
-        let before = buf.len();
-        let pad = pad_stream_batch_tail(&mut buf, Some(last), mss_padding_record_limit(1440));
-        assert_eq!(pad, 0);
-        assert_eq!(buf.len(), before);
-        assert_eq!(BigEndian::read_u16(&buf[last + 4..last + 6]), 0);
-        let _ = crate::crypto::set_pad_mode(&prev);
-    }
 
-    #[test]
-    fn stream_padding_only_touches_last_frame_when_cheap() {
-        let _g = crate::crypto::PAD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let prev = crate::crypto::pad_mode_name();
-        let _ = crate::crypto::set_pad_mode("bucket");
-        let mut buf = Vec::new();
-        let _first = append_unpadded_frame(&mut buf, 1, &vec![0u8; 4990], None);
-        let last = append_unpadded_frame(&mut buf, 2, &vec![0u8; 4990], None);
-        assert_eq!(BigEndian::read_u16(&buf[4..6]), 0);
-        let before = buf.len();
-        let pad = pad_stream_batch_tail(&mut buf, Some(last), mss_padding_record_limit(1440));
-        assert!(pad > 0 && pad <= stream_padding_budget(before));
-        assert_eq!(BigEndian::read_u16(&buf[last + 4..last + 6]) as usize, pad);
-        assert_eq!((buf.len() + TLS_RECORD_OVERHEAD_RESERVE) % 1440, 0);
+        let salt = [9u8; crate::crypto::ENC_SALT_SIZE];
+        let tx = crate::crypto::InnerCipher::gcm("batch-padding-test", &salt).unwrap();
+        let rx = crate::crypto::InnerCipher::gcm("batch-padding-test", &salt).unwrap();
+        let mut stream = Vec::new();
+        let first = append_unpadded_frame(&mut stream, 1, &vec![0x31; 4990], Some(&tx));
+        let second = append_unpadded_frame(&mut stream, 2, &vec![0x52; 4990], Some(&tx));
+        // Probe/control traffic can be appended after data frames in the same TLS batch.
+        append_padded_frame_with_limit(&mut stream, 0, b"probe", None, 1);
+        let first_header = stream[first..first + HEADER_SIZE].to_vec();
+        let second_header = stream[second..second + HEADER_SIZE].to_vec();
+
+        let before = stream.len();
+        let added = pad_stream_batch_tail(&mut stream, Some(second), mss_padding_record_limit(1440));
+        assert!(added >= HEADER_SIZE);
+        assert!(added - HEADER_SIZE <= stream_padding_budget(before));
+        assert_eq!(&stream[first..first + HEADER_SIZE], first_header.as_slice());
+        assert_eq!(&stream[second..second + HEADER_SIZE], second_header.as_slice());
+
+        let mut scanner = FrameScanner::new();
+        let mut cursor = std::io::Cursor::new(stream);
+        let (mut a, seq_a) = scanner.read_frame(&mut cursor).unwrap().unwrap();
+        assert_eq!(seq_a, 1);
+        let a_len = rx.open_in_place(&mut a, seq_a, a.len() as u32, scanner.last_pad_len).unwrap().len();
+        a.truncate(a_len);
+        assert_eq!(a, vec![0x31; 4990]);
+        release_frame_vec(a);
+
+        let (mut b, seq_b) = scanner.read_frame(&mut cursor).unwrap().unwrap();
+        assert_eq!(seq_b, 2);
+        let b_len = rx.open_in_place(&mut b, seq_b, b.len() as u32, scanner.last_pad_len).unwrap().len();
+        b.truncate(b_len);
+        assert_eq!(b, vec![0x52; 4990]);
+        release_frame_vec(b);
+
+        let (probe, probe_seq) = scanner.read_frame(&mut cursor).unwrap().unwrap();
+        assert_eq!(probe_seq, 0);
+        assert_eq!(probe, b"probe");
+        let (cover, cover_seq) = scanner.read_frame(&mut cursor).unwrap().unwrap();
+        assert_eq!(cover_seq, 0);
+        assert!(cover.is_empty());
+        assert!(cursor.position() as usize == cursor.get_ref().len());
         let _ = crate::crypto::set_pad_mode(&prev);
     }
 
