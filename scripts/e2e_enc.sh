@@ -97,6 +97,8 @@ printf 'AEAD E2E: srv=%s probe=%s algo=%s(%s) probe_rc=%s online=%s\n' \
 if [ "$RC" -ne 0 ]; then
   echo '--- probe ---'
   cat "$PROBE_LOG"
+  echo '--- server ---'
+  cat "$SRV_LOG"
 fi
 if [ -n "$ERRORS" ]; then
   echo '--- server errors ---'
