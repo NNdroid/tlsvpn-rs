@@ -141,7 +141,7 @@ jobs:
 
     - name: Record the Go commit this run builds
       run: |
-        # Rust main always validates against the current Go main protocol line.
+        # Prefer the matching Go branch for paired pull requests; otherwise validate against Go main.
         git -C go-impl log -1 --format='go-impl @ %h (%s)'
         cat <<'EOF'
         If the Go build below fails on tlsvpn source, the break is in NNdroid/tlsvpn,
