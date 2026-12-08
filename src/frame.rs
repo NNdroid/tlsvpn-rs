@@ -126,40 +126,38 @@ pub fn stream_padding_budget(batch_len: usize) -> usize {
     (batch_len * STREAM_PAD_RATIO_PERCENT / 100).min(STREAM_PAD_ABSOLUTE_LIMIT)
 }
 
-/// Add cover bytes only to the final frame of an aggregated plaintext batch.
-/// Alignment is accepted only when the required cover fits the bounded traffic
-/// budget. Otherwise the real bytes are sent unchanged and TCP naturally lets
-/// the next write fill the previous segment's remaining space.
+/// Append a dedicated seq=0 cover frame to an aggregated TLS plaintext batch.
+///
+/// Never mutate an already serialized data-frame header here: pad_len is part of
+/// the inner AEAD AAD, so changing it after sealing invalidates the tag. A
+/// standalone empty control frame also keeps padding after any subsequently
+/// queued probe/control frames, preserving the TCP byte-stream frame boundaries.
 pub fn pad_stream_batch_tail(
     buf: &mut Vec<u8>,
-    last_frame_start: Option<usize>,
+    _last_frame_start: Option<usize>,
     record_limit: usize,
 ) -> usize {
     if pad_mode_name() == PAD_MODE_OFF || buf.is_empty() {
         return 0;
     }
-    let Some(start) = last_frame_start else {
-        return 0;
-    };
-    if start + 10 > buf.len() {
-        return 0;
-    }
-    let target = stream_aligned_tls_plaintext_target(buf.len(), record_limit);
-    let pad_len = target.saturating_sub(buf.len());
-    if pad_len == 0 || pad_len > u16::MAX as usize {
+    let frame_overhead = HEADER_SIZE;
+    let target = stream_aligned_tls_plaintext_target(buf.len() + frame_overhead, record_limit);
+    let pad_len = target.saturating_sub(buf.len() + frame_overhead);
+    if pad_len == 0 || pad_len > u16::MAX as usize || pad_len >= PADDING_CACHE.len() {
         return 0;
     }
     if pad_len > stream_padding_budget(buf.len()) {
         return 0;
     }
-    let old_pad = BigEndian::read_u16(&buf[start + 4..start + 6]) as usize;
-    if old_pad + pad_len > u16::MAX as usize || pad_len >= PADDING_CACHE.len() {
-        return 0;
-    }
-    BigEndian::write_u16(&mut buf[start + 4..start + 6], (old_pad + pad_len) as u16);
+
+    // Empty seq=0 frames are already defined as keepalive/control frames. Their
+    // payload is entirely padding, so no ciphertext or existing frame AAD changes.
+    buf.extend_from_slice(&0u32.to_be_bytes());
+    buf.extend_from_slice(&(pad_len as u16).to_be_bytes());
+    buf.extend_from_slice(&0u32.to_be_bytes());
     let offset = RNG.with(|rng| rng.borrow_mut().gen_range(0, PADDING_CACHE.len() - pad_len));
     buf.extend_from_slice(&PADDING_CACHE[offset..offset + pad_len]);
-    pad_len
+    frame_overhead + pad_len
 }
 
 pub struct FrameScanner {
