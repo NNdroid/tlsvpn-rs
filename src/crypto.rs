@@ -255,6 +255,82 @@ pub fn verify_server_response_proof(proof_hex: &str, raw_json: &[u8], exporter: 
     mac.verify_slice(&proof).is_ok()
 }
 
+#[cfg(test)]
+mod server_response_proof_tests {
+    use super::*;
+
+    #[test]
+    fn response_proof_binds_exact_wire_json_and_exporter() {
+        let exporter = [0x42u8; PSK_PROOF_LEN];
+        let unsigned = br#"{"server_proof":"","protocol_version":6,"success":true,"ipv4":"10.0.0.2"}"#;
+        let proof = server_response_proof_hex(unsigned, &exporter).unwrap();
+        let raw = format!(
+            r#"{{"server_proof":"{}","protocol_version":6,"success":true,"ipv4":"10.0.0.2"}}"#,
+            proof
+        );
+        assert!(verify_server_response_proof(&proof, raw.as_bytes(), &exporter));
+
+        let tampered = raw.replace("10.0.0.2", "10.0.0.99");
+        assert!(!verify_server_response_proof(&proof, tampered.as_bytes(), &exporter));
+
+        let mut wrong_exporter = exporter;
+        wrong_exporter[0] ^= 0xff;
+        assert!(!verify_server_response_proof(&proof, raw.as_bytes(), &wrong_exporter));
+    }
+
+    #[test]
+    fn response_proof_accepts_whitespace_and_escaped_key_without_reserialization() {
+        let exporter = [0x31u8; PSK_PROOF_LEN];
+        let unsigned = br#"{ "server_proof" : "", "protocol_version" : 6, "success" : true }"#;
+        let proof = server_response_proof_hex(unsigned, &exporter).unwrap();
+        let raw = format!(
+            r#"{{ "server_proof" : "{}", "protocol_version" : 6, "success" : true }}"#,
+            proof
+        );
+        assert!(verify_server_response_proof(&proof, raw.as_bytes(), &exporter));
+
+        let escaped_unsigned = br#"{ "\u0073erver_proof" : "", "protocol_version" : 6, "success" : true }"#;
+        let escaped_proof = server_response_proof_hex(escaped_unsigned, &exporter).unwrap();
+        let escaped_raw = format!(
+            r#"{{ "\u0073erver_proof" : "{}", "protocol_version" : 6, "success" : true }}"#,
+            escaped_proof
+        );
+        assert!(verify_server_response_proof(
+            &escaped_proof,
+            escaped_raw.as_bytes(),
+            &exporter
+        ));
+    }
+
+    #[test]
+    fn response_proof_rejects_duplicate_keys_at_every_depth() {
+        let exporter = [0x73u8; PSK_PROOF_LEN];
+        let unsigned_top = br#"{"server_proof":"","protocol_version":6,"success":true}"#;
+        let top_proof = server_response_proof_hex(unsigned_top, &exporter).unwrap();
+        let duplicate_top = format!(
+            r#"{{"server_proof":"{}","\u0073erver_proof":"ignored","protocol_version":6,"success":true}}"#,
+            top_proof
+        );
+        assert!(!verify_server_response_proof(
+            &top_proof,
+            duplicate_top.as_bytes(),
+            &exporter
+        ));
+
+        let unsigned_nested = br#"{"server_proof":"","protocol_version":6,"success":true,"meta":{"x":1}}"#;
+        let nested_proof = server_response_proof_hex(unsigned_nested, &exporter).unwrap();
+        let duplicate_nested = format!(
+            r#"{{"server_proof":"{}","protocol_version":6,"success":true,"meta":{{"x":1,"x":2}}}}"#,
+            nested_proof
+        );
+        assert!(!verify_server_response_proof(
+            &nested_proof,
+            duplicate_nested.as_bytes(),
+            &exporter
+        ));
+    }
+}
+
 /// 计算握手 PSK 证明：hex(HMAC-SHA256(key=sha256(psk), msg=exporter))。
 /// exporter 由调用方从各自 TLS 连接上导出（两端同连接同值）。
 /// 对齐 Go pskProofHex（crypto.go:368）。
