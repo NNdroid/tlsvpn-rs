@@ -23,7 +23,7 @@ function renderedIndex(src) {
       '<button data-v="zh-CN" onclick="setLang(\'zh-CN\')">简中</button>\n        <button data-v="zh-TW" onclick="setLang(\'zh-TW\')">繁中</button>'
     );
   }
-  for (const asset of ['frameviz.js', 'metrics.js', 'stream.js']) {
+  for (const asset of ['frame-visualizer.js', 'metric-corrections.js', 'sse.js']) {
     if (!html.includes(`src="${asset}"`)) {
       html = html.replace('</body>', `<script src="${asset}"></script>\n</body>`);
     }
@@ -155,7 +155,14 @@ for (const lang of ['zh-CN', 'zh-TW', 'en', 'de', 'fr', 'ja']) {
   await page.goto(origin, { waitUntil: 'domcontentloaded' });
   await page.evaluate(v => localStorage.setItem('tlsvpn_lang', v), lang);
   await page.reload({ waitUntil: 'domcontentloaded' });
-  await page.waitForTimeout(400);
+  await page.waitForFunction(() => {
+    const first=document.getElementById('diag-throughput')?.diagPlot?.first;
+    const selects=['diag-client','diag-conn','tr-client','loglevel'];
+    return first===1700000000000 && selects.every(id=>{
+      const el=document.getElementById(id);
+      return el && getComputedStyle(el).display==='none';
+    });
+  }, null, {timeout:5000});
   const state = await page.evaluate(() => ({
     langType: typeof LANG,
     i18nType: typeof I18N,
@@ -173,8 +180,8 @@ for (const lang of ['zh-CN', 'zh-TW', 'en', 'de', 'fr', 'ja']) {
   if (!state.framevizCard) failures.push(`[${lang}] frame visualizer did not render`);
   const diagnosticsState=await page.evaluate(()=>({cards:document.querySelectorAll('.diagnostic-card').length,
     sampled:document.getElementById('diag-throughput')?.diagPlot?.first,title:document.getElementById('diag-title')?.textContent}));
-  if(diagnosticsState.cards!==6||diagnosticsState.sampled!==1700000000000||!diagnosticsState.title)
-    failures.push('['+lang+'] diagnostic charts did not receive SSE history');
+  if(diagnosticsState.cards!==7||diagnosticsState.sampled!==1700000000000||!diagnosticsState.title)
+    failures.push('['+lang+'] diagnostic charts did not receive SSE history: '+JSON.stringify(diagnosticsState));
   await page.evaluate(()=>{document.getElementById('pane-conns').style.display='block';renderConnsTable(lastStats,false);});
   await page.locator('[data-tcp-id="a"]').click();
   const tcpState=await page.evaluate(()=>({open:document.getElementById('tcp-dialog').open,nodelay:document.querySelector('[data-tcp-field="nodelay"]').textContent,keepalive:document.querySelector('[data-tcp-field="keepalive"]').textContent,congestion:document.querySelector('[data-tcp-field="congestion"]').textContent,unavailable:document.querySelector('[data-tcp-field="delivery_rate_Bps"]').textContent}));
@@ -256,7 +263,7 @@ for (const deviceScaleFactor of [1,2]) {
     await chartPage.mouse.move(box.x+box.width*0.6,box.y+70);
     const linked=await chartPage.evaluate(()=>[...document.querySelectorAll('.diagnostic-card canvas')].map(c=>c.dataset.diagHover));
     if(!linked[0]||linked.some(t=>t!==linked[0]))failures.push('diagnostic hover did not synchronize');
-    const nativeVisible=await chartPage.evaluate(()=>[...document.querySelectorAll('select')].filter(s=>getComputedStyle(s).visibility!=='hidden').map(s=>s.id));
+    const nativeVisible=await chartPage.evaluate(()=>[...document.querySelectorAll('select')].filter(s=>getComputedStyle(s).display!=='none').map(s=>s.id));
     if(nativeVisible.length)failures.push('native selects still visible: '+nativeVisible.join(','));
     const clientDropdown=chartPage.locator('#diag-client').locator('..');
     await clientDropdown.locator('.dl-btn').click();

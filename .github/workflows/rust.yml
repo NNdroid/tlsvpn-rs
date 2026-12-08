@@ -11,6 +11,14 @@ jobs:
   test-and-bench:
     runs-on: ubuntu-latest
     steps:
+    - name: Resolve matching Go source ref
+      id: go-source-ref
+      run: |
+        ref=main
+        if [ -n "${GITHUB_HEAD_REF:-}" ] && git ls-remote --exit-code https://github.com/NNdroid/tlsvpn.git "refs/heads/${GITHUB_HEAD_REF}" >/dev/null 2>&1; then
+          ref="$GITHUB_HEAD_REF"
+        fi
+        echo "ref=$ref" >> "$GITHUB_OUTPUT"
     - uses: actions/checkout@v4
 
     - name: Validate installer
@@ -62,9 +70,10 @@ jobs:
         TLSVPN_GOLDEN: "testdata/protocol_golden.json"
       run: |
         # Go main is the protocol-v3 source paired with Rust main.
-        curl -fsSL -o testdata/protocol_golden.json \
-          "https://raw.githubusercontent.com/NNdroid/tlsvpn/main/testdata/protocol_golden.json" \
-          || echo "golden vector fetch failed — running without cross-check"
+        curl --fail --show-error --silent --location --retry 5 \
+          -o testdata/protocol_golden.json \
+          "https://raw.githubusercontent.com/NNdroid/tlsvpn/${{ steps.go-source-ref.outputs.ref }}/testdata/protocol_golden.json"
+        test -s testdata/protocol_golden.json
         cargo test --verbose --test protocol_conformance
 
     - name: Benchmark Protocol
@@ -114,16 +123,25 @@ jobs:
       with:
         go-version: 'stable'
 
+    - name: Resolve matching Go source ref
+      id: go-source-ref
+      run: |
+        ref=main
+        if [ -n "${GITHUB_HEAD_REF:-}" ] && git ls-remote --exit-code https://github.com/NNdroid/tlsvpn.git "refs/heads/${GITHUB_HEAD_REF}" >/dev/null 2>&1; then
+          ref="$GITHUB_HEAD_REF"
+        fi
+        echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
     - name: Checkout Go implementation (cross-language matrix)
       uses: actions/checkout@v4
       with:
         repository: NNdroid/tlsvpn
-        ref: main
+        ref: ${{ steps.go-source-ref.outputs.ref }}
         path: go-impl
 
     - name: Record the Go commit this run builds
       run: |
-        # Rust main always validates against the current Go main protocol line.
+        # Prefer the matching Go branch for paired pull requests; otherwise validate against Go main.
         git -C go-impl log -1 --format='go-impl @ %h (%s)'
         cat <<'EOF'
         If the Go build below fails on tlsvpn source, the break is in NNdroid/tlsvpn,

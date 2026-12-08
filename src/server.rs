@@ -3235,7 +3235,8 @@ fn handle_handshake(
     c_sess.brutal_tx.store(server_tx_rate, Ordering::Relaxed);
     c_sess.brutal_rx.store(client_tx_rate, Ordering::Relaxed);
 
-    let resp = HandshakeResp {
+    let mut resp = HandshakeResp {
+        server_proof: String::new(),
         protocol_version: crate::protocol::PROTOCOL_VERSION,
         session_epoch: response_epoch,
         success: true,
@@ -3266,6 +3267,29 @@ fn handle_handshake(
         session_token: response_token.clone(),
         tls: observed_tls_handshake(sess),
         peer_info: Some(local_peer_info()),
+    };
+    let mut response_exporter = [0u8; PSK_PROOF_LEN];
+    if let Err(e) = sess.tls.export_keying_material(
+        &mut response_exporter,
+        SERVER_RESPONSE_PROOF_LABEL,
+        None,
+    ) {
+        error!("[{}] failed to export TLS keying material for server response proof: {}", resp.client_id, e);
+        return HandshakeOutcome::Close;
+    }
+    let unsigned_resp_json = match serde_json::to_vec(&resp) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            error!("[{}] failed to serialize unsigned handshake response: {}", resp.client_id, e);
+            return HandshakeOutcome::Close;
+        }
+    };
+    resp.server_proof = match server_response_proof_hex(&unsigned_resp_json, &response_exporter) {
+        Ok(proof) => proof,
+        Err(e) => {
+            error!("[{}] failed to authenticate handshake response: {}", resp.client_id, e);
+            return HandshakeOutcome::Close;
+        }
     };
     let resp_json = serde_json::to_vec(&resp).unwrap();
     let mut buf = Vec::with_capacity(1024);

@@ -300,8 +300,8 @@ fn test_protocol_v3_typed_controls_match_go() {
     let g = golden_or_skip!();
     // control_frames 是 v3 引入的 typed-control 家族契约（含 v5 的 0x07
     // active-paths）。golden 的 version 号随协议演进递增，这里锁定当前协议
-    // v5，与 Go 端 protocolVersion 一致；升级时需同步更新。
-    assert_eq!(g.version, 5, "Go golden contract must be current protocol v5");
+    // v6，与 Go 端 protocolVersion 一致；升级时需同步更新。
+    assert_eq!(g.version, 6, "Go golden contract must be current protocol v6");
     let controls: std::collections::HashMap<_, _> = g
         .control_frames
         .iter()
@@ -536,6 +536,7 @@ fn full_tls_info_shape() -> TlsHandshakeInfoShape {
 
 #[derive(serde::Serialize, Default)]
 struct HandshakeRespShape {
+    server_proof: String,
     #[serde(skip_serializing_if = "is_zero_i64")]
     protocol_version: i64,
     #[serde(skip_serializing_if = "is_zero_u64")]
@@ -638,7 +639,8 @@ fn test_handshake_req_field_names() {
 fn test_handshake_resp_field_names() {
     // Rust 端 Resp 的完整字段集合（与 Go frame.go 的 HandshakeResp 对齐）
     let full = HandshakeRespShape {
-        protocol_version: 3,
+        server_proof: "proof".into(),
+        protocol_version: 6,
         session_epoch: 1,
         success: true,
         message: "OK".into(),
@@ -685,6 +687,7 @@ fn test_handshake_resp_field_names() {
         "padding",
         "peer_info",
         "protocol_version",
+        "server_proof",
         "session_epoch",
         "session_id",
         "session_token",
@@ -729,7 +732,8 @@ fn test_golden_handshake_keys_match_rust() {
         ..Default::default()
     };
     let resp_full = HandshakeRespShape {
-        protocol_version: 3,
+        server_proof: "proof".into(),
+        protocol_version: 6,
         session_epoch: 1,
         success: true,
         message: "OK".into(),

@@ -87,8 +87,9 @@ pub const STREAM_PAD_RATIO_PERCENT: usize = 10;
 pub const STREAM_PAD_ABSOLUTE_LIMIT: usize = 512;
 
 /// Data-plane aggregation primitive: append one TLSVPN frame with zero
-/// per-frame cover padding. The final frame in the TLS plaintext batch receives
-/// all cover bytes after multiple frames have naturally packed together.
+/// per-frame cover padding. Batch cover bytes are emitted as a separate seq=0
+/// control frame after aggregation, so encrypted frame AAD and stream boundaries
+/// remain immutable.
 pub fn append_unpadded_frame(
     buf: &mut Vec<u8>,
     seq: u32,
@@ -126,37 +127,35 @@ pub fn stream_padding_budget(batch_len: usize) -> usize {
     (batch_len * STREAM_PAD_RATIO_PERCENT / 100).min(STREAM_PAD_ABSOLUTE_LIMIT)
 }
 
-/// Add cover bytes only to the final frame of an aggregated plaintext batch.
-/// Alignment is accepted only when the required cover fits the bounded traffic
-/// budget. Otherwise the real bytes are sent unchanged and TCP naturally lets
-/// the next write fill the previous segment's remaining space.
+/// Append a dedicated seq=0 cover frame to an aggregated TLS plaintext batch.
+///
+/// Never mutate an already serialized data-frame header here: pad_len is part of
+/// the inner AEAD AAD, so changing it after sealing invalidates the tag. A
+/// standalone empty control frame also keeps padding after any subsequently
+/// queued probe/control frames, preserving the TCP byte-stream frame boundaries.
 pub fn pad_stream_batch_tail(
     buf: &mut Vec<u8>,
-    last_frame_start: Option<usize>,
+    _last_frame_start: Option<usize>,
     record_limit: usize,
 ) -> usize {
     if pad_mode_name() == PAD_MODE_OFF || buf.is_empty() {
         return 0;
     }
-    let Some(start) = last_frame_start else {
-        return 0;
-    };
-    if start + 10 > buf.len() {
-        return 0;
-    }
-    let target = stream_aligned_tls_plaintext_target(buf.len(), record_limit);
-    let pad_len = target.saturating_sub(buf.len());
-    if pad_len == 0 || pad_len > u16::MAX as usize {
+    let frame_overhead = HEADER_SIZE;
+    let target = stream_aligned_tls_plaintext_target(buf.len() + frame_overhead, record_limit);
+    let pad_len = target.saturating_sub(buf.len() + frame_overhead);
+    if pad_len == 0 || pad_len > u16::MAX as usize || pad_len >= PADDING_CACHE.len() {
         return 0;
     }
     if pad_len > stream_padding_budget(buf.len()) {
         return 0;
     }
-    let old_pad = BigEndian::read_u16(&buf[start + 4..start + 6]) as usize;
-    if old_pad + pad_len > u16::MAX as usize || pad_len >= PADDING_CACHE.len() {
-        return 0;
-    }
-    BigEndian::write_u16(&mut buf[start + 4..start + 6], (old_pad + pad_len) as u16);
+
+    // Empty seq=0 frames are already defined as keepalive/control frames. Their
+    // payload is entirely padding, so no ciphertext or existing frame AAD changes.
+    buf.extend_from_slice(&0u32.to_be_bytes());
+    buf.extend_from_slice(&(pad_len as u16).to_be_bytes());
+    buf.extend_from_slice(&0u32.to_be_bytes());
     let offset = RNG.with(|rng| rng.borrow_mut().gen_range(0, PADDING_CACHE.len() - pad_len));
     buf.extend_from_slice(&PADDING_CACHE[offset..offset + pad_len]);
     pad_len
@@ -549,38 +548,56 @@ mod tests {
     }
 
     #[test]
-    fn stream_padding_skips_wasteful_single_mtu_batch() {
+    fn stream_padding_uses_standalone_control_frame_and_preserves_aead() {
         let _g = crate::crypto::PAD_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let prev = crate::crypto::pad_mode_name();
         let _ = crate::crypto::set_pad_mode("bucket");
-        let mut buf = Vec::new();
-        let last = append_unpadded_frame(&mut buf, 1, &vec![0u8; 1500], None);
-        let before = buf.len();
-        let pad = pad_stream_batch_tail(&mut buf, Some(last), mss_padding_record_limit(1440));
-        assert_eq!(pad, 0);
-        assert_eq!(buf.len(), before);
-        assert_eq!(BigEndian::read_u16(&buf[last + 4..last + 6]), 0);
-        let _ = crate::crypto::set_pad_mode(&prev);
-    }
 
-    #[test]
-    fn stream_padding_only_touches_last_frame_when_cheap() {
-        let _g = crate::crypto::PAD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let prev = crate::crypto::pad_mode_name();
-        let _ = crate::crypto::set_pad_mode("bucket");
-        let mut buf = Vec::new();
-        let _first = append_unpadded_frame(&mut buf, 1, &vec![0u8; 4990], None);
-        let last = append_unpadded_frame(&mut buf, 2, &vec![0u8; 4990], None);
-        assert_eq!(BigEndian::read_u16(&buf[4..6]), 0);
-        let before = buf.len();
-        let pad = pad_stream_batch_tail(&mut buf, Some(last), mss_padding_record_limit(1440));
-        assert!(pad > 0 && pad <= stream_padding_budget(before));
-        assert_eq!(BigEndian::read_u16(&buf[last + 4..last + 6]) as usize, pad);
-        assert_eq!((buf.len() + TLS_RECORD_OVERHEAD_RESERVE) % 1440, 0);
+        let salt = [9u8; crate::crypto::ENC_SALT_SIZE];
+        let tx = crate::crypto::InnerCipher::gcm("batch-padding-test", &salt).unwrap();
+        let rx = crate::crypto::InnerCipher::gcm("batch-padding-test", &salt).unwrap();
+        let mut stream = Vec::new();
+        let first = append_unpadded_frame(&mut stream, 1, &vec![0x31; 4800], Some(&tx));
+        let second = append_unpadded_frame(&mut stream, 2, &vec![0x52; 4800], Some(&tx));
+        // Probe/control traffic can be appended after data frames in the same TLS batch.
+        append_padded_frame_with_limit(&mut stream, 0, b"probe", None, 1);
+        let first_header = stream[first..first + HEADER_SIZE].to_vec();
+        let second_header = stream[second..second + HEADER_SIZE].to_vec();
+
+        let before = stream.len();
+        let added = pad_stream_batch_tail(&mut stream, Some(second), mss_padding_record_limit(1440));
+        assert!(added > 0 && added <= stream_padding_budget(before));
+        assert_eq!(stream.len(), before + HEADER_SIZE + added);
+        assert_eq!(&stream[first..first + HEADER_SIZE], first_header.as_slice());
+        assert_eq!(&stream[second..second + HEADER_SIZE], second_header.as_slice());
+
+        let mut scanner = FrameScanner::new();
+        let mut cursor = std::io::Cursor::new(stream);
+        let (mut a, seq_a) = scanner.read_frame(&mut cursor).unwrap().unwrap();
+        assert_eq!(seq_a, 1);
+        let a_wire_len = a.len() as u32;
+        let a_len = rx.open_in_place(&mut a, seq_a, a_wire_len, scanner.last_pad_len).unwrap().len();
+        a.truncate(a_len);
+        assert_eq!(a, vec![0x31; 4800]);
+        release_frame_vec(a);
+
+        let (mut b, seq_b) = scanner.read_frame(&mut cursor).unwrap().unwrap();
+        assert_eq!(seq_b, 2);
+        let b_wire_len = b.len() as u32;
+        let b_len = rx.open_in_place(&mut b, seq_b, b_wire_len, scanner.last_pad_len).unwrap().len();
+        b.truncate(b_len);
+        assert_eq!(b, vec![0x52; 4800]);
+        release_frame_vec(b);
+
+        let (probe, probe_seq) = scanner.read_frame(&mut cursor).unwrap().unwrap();
+        assert_eq!(probe_seq, 0);
+        assert_eq!(probe, b"probe");
+        let (cover, cover_seq) = scanner.read_frame(&mut cursor).unwrap().unwrap();
+        assert_eq!(cover_seq, 0);
+        assert!(cover.is_empty());
+        assert!(cursor.position() as usize == cursor.get_ref().len());
         let _ = crate::crypto::set_pad_mode(&prev);
     }
 

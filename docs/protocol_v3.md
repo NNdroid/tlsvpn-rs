@@ -1,8 +1,8 @@
-# TLSVPN Protocol v3
+# TLSVPN Protocol v6
 
 Status: normative protocol specification for the current implementation.
 
-This document is the protocol source of truth. Code, tests and cross-language implementations MUST follow it. Protocol v3 intentionally does **not** preserve wire compatibility with v2.
+This document is the protocol source of truth. Code, tests and cross-language implementations MUST follow it. Protocol v6 requires TLS-exporter authentication of every successful server handshake response and intentionally does **not** preserve wire compatibility with v5.
 
 ## 1. Transport and connection model
 
@@ -11,10 +11,10 @@ TLSVPN runs over TCP protected by TLS. One logical VPN session may use multiple 
 The application protocol version is exactly:
 
 ```text
-protocol_version = 3
+protocol_version = 6
 ```
 
-A peer advertising any other version MUST be rejected. There is no v2 fallback, downgrade path, legacy magic dispatch, or alternate interpretation of v3 bytes.
+A peer advertising any other version MUST be rejected. There is no v5 fallback, downgrade path, legacy magic dispatch, or alternate interpretation of v6 bytes.
 
 The implementation currently advertises ALPN `h2`; TLS is still used as a byte-stream transport, not as HTTP/2 framing.
 
@@ -77,7 +77,7 @@ The client sends a JSON object with these fields:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `protocol_version` | integer | MUST equal `3`. |
+| `protocol_version` | integer | MUST equal `6`. |
 | `client_instance` | string | Process-instance identity; a changed instance establishes a new session epoch. |
 | `conn_id` | string | Diagnostic UUID identifying one physical connection. |
 | `client_id` | string | Stable logical client UUID derived from authenticated identity inputs. |
@@ -98,7 +98,7 @@ The client sends a JSON object with these fields:
 | `session_token` | string | Random existing-session possession token, encoded as 64 hex characters. |
 | `peer_info` | object | Diagnostic peer metadata only. |
 
-The server MUST require exact v3 and exact configured inner-encryption compatibility. An invalid FEC request is rejected rather than silently clamped to another wire value.
+The server MUST require exact v6 and exact configured inner-encryption compatibility. An invalid FEC request is rejected rather than silently clamped to another wire value.
 
 ## 5. Handshake response
 
@@ -106,7 +106,8 @@ A successful response contains:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `protocol_version` | integer | MUST equal `3`. |
+| `server_proof` | string | Mandatory 32-byte HMAC-SHA256 over the exact response JSON with this field empty. |
+| `protocol_version` | integer | MUST equal `6`. |
 | `session_epoch` | integer | Logical key/sequence epoch. |
 | `success` | bool | Handshake result. |
 | `message` | string | Human-readable result. |
@@ -127,9 +128,15 @@ A successful response contains:
 | `tls` | object | Server-observed TLS diagnostics. |
 | `peer_info` | object | Authenticated peer diagnostics. |
 
-Fields using `omitempty`/`skip_serializing_if` may be absent only when their semantic value is empty. Absence never enables a v2 interpretation. `protocol_version=3` is mandatory on every request and successful response.
+Fields using `omitempty`/`skip_serializing_if` may be absent only when their semantic value is empty. Absence never enables a legacy interpretation. `protocol_version=6` is mandatory on every request and successful response.
 
-### 5.1 `peer_info`
+### 5.1 Server response authentication (protocol v6)
+
+Every successful response MUST include `server_proof`, a 32-byte HMAC-SHA256 encoded as 64 lowercase hexadecimal characters. The server first serializes the complete response with `server_proof` set to the empty string, computes the proof over those exact bytes, and then serializes the response with the proof populated. The client replaces the single received `server_proof` value with an empty string in the original JSON byte sequence and verifies the HMAC before trusting or applying any response field. Missing, duplicate, malformed, or invalid proofs MUST fail closed.
+
+The exporter label is `tlsvpn server response proof v1` (empty context, 32 bytes). The HMAC input is the domain separator `tlsvpn handshake response authentication v1` followed by one NUL byte and the exact unsigned response JSON bytes. This uses a distinct exporter label from the client PSK proof and avoids cross-language JSON re-serialization differences.
+
+### 5.2 `peer_info`
 
 `peer_info` is diagnostic only and MUST NOT participate in authorization. Its current string fields are:
 
@@ -145,7 +152,7 @@ git_commit
 build_time
 ```
 
-### 5.2 `tls`
+### 5.3 `tls`
 
 The response may include:
 
@@ -206,7 +213,7 @@ Current v3 kinds:
 0x02  FEC_MODE
 ```
 
-No other kind is valid in protocol v3. Unknown kinds are protocol errors.
+No other kind is valid in protocol v6. Unknown kinds are protocol errors.
 
 An empty `seq=0` payload is KEEPALIVE and has no `control_kind` byte.
 
@@ -436,7 +443,7 @@ A single physical connection failure may cause the corresponding connection hand
 
 At minimum, these are protocol errors in v3:
 
-- `protocol_version != 3`;
+- `protocol_version != 6`;
 - unknown non-empty post-handshake `control_kind`;
 - malformed FEC_MODE payload, non-zero reserved flags, zero generation or invalid boundary;
 - malformed FEC_PARITY descriptor;
@@ -450,7 +457,7 @@ Protocol errors MUST terminate the affected physical connection rather than rein
 
 ## 17. Cross-language conformance
 
-`testdata/protocol_golden.json` in the Go repository is the machine-readable deterministic wire contract. It MUST carry `version: 3` and be regenerated whenever a deliberate v3 wire change is made.
+`testdata/protocol_golden.json` in the Go repository is the machine-readable deterministic wire contract. It MUST carry `version: 6` and be regenerated whenever a deliberate v3 wire change is made.
 
 Go and Rust implementations MUST validate the same golden vectors for:
 
@@ -463,4 +470,4 @@ Go and Rust implementations MUST validate the same golden vectors for:
 
 An implementation is not v3-compatible until it implements this contract exactly. No v2 compatibility shim is part of v3.
 
-Any future deliberate wire-incompatible semantic change MUST increment the application protocol version rather than adding ambiguous fallback behavior to v3.
+Any future deliberate wire-incompatible semantic change MUST increment the application protocol version rather than adding ambiguous fallback behavior to v6.

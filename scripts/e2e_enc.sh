@@ -66,7 +66,7 @@ e2e_config "$CFG" server "127.0.0.1:$PORT" \
   '"min_enc": "gcm"' \
   "\"enc_algo\": \"$ALGO\"" \
   '"pad_mode": "off"' \
-  '"log_level": "info"' \
+  '"log_level": "debug"' \
   "\"server\": {\"cert\": \"$CERT\", \"key\": \"$KEY\", \"v4_cidr\": \"10.77.0.0/24\", \"v6_cidr\": \"fd77::/64\"}"
 
 "$SRV_BIN" -c "$(e2e_winpath "$CFG")" >"$SRV_LOG" 2>&1 &
@@ -97,6 +97,8 @@ printf 'AEAD E2E: srv=%s probe=%s algo=%s(%s) probe_rc=%s online=%s\n' \
 if [ "$RC" -ne 0 ]; then
   echo '--- probe ---'
   cat "$PROBE_LOG"
+  echo '--- server ---'
+  cat "$SRV_LOG"
 fi
 if [ -n "$ERRORS" ]; then
   echo '--- server errors ---'

@@ -213,7 +213,7 @@ Certificates can use lego/ACME, self-signed, or an existing cert/key pair. Daily
 1. **Kernel module** — Brutal mode needs the Linux `tcp_brutal` module; elsewhere a warning is logged and it continues without it.
 2. **Permissions** — TAP requires `/dev/net/tun` access, typically root.
 3. **Client identity** — the ClientID derives from canonical TAP MAC + PSK. If no MAC is configured or readable, including `"tap": "mem"`, the client generates and persists a random non-zero unicast MAC together with its token and epoch.
-4. **Interoperability** — current Go and Rust builds share strict protocol v3 and byte-for-byte golden vectors, including typed controls, frame headers, and data/FEC AEAD-domain vectors. All four current inner AEAD algorithms are interoperable across implementations. Upgrade both ends together; protocol v3 has no v2 fallback, so an old binary is refused rather than downgraded.
+4. **Interoperability** — current Go and Rust builds share strict protocol v6 and byte-for-byte golden vectors, including typed controls, frame headers, and data/FEC AEAD-domain vectors. All four current inner AEAD algorithms are interoperable across implementations. Upgrade both ends together; protocol v6 requires a TLS-exporter-authenticated server handshake response and has no v5 fallback, so an old binary is refused rather than downgraded.
 
 ## Cortex-A55 / RK3568 optimized build
 

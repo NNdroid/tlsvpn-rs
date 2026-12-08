@@ -49,6 +49,7 @@ struct HandshakeReq {
 
 #[derive(serde::Deserialize, Debug)]
 struct HandshakeResp {
+    server_proof: String,
     protocol_version: Option<i64>,
     session_epoch: Option<u64>,
     success: bool,
@@ -65,6 +66,38 @@ struct HandshakeResp {
     enc_algo: Option<i64>,
     enc_salt: Option<String>,
     enc_salt2: Option<String>,
+}
+
+const SERVER_RESPONSE_PROOF_LABEL: &[u8] = b"tlsvpn server response proof v1";
+const SERVER_RESPONSE_PROOF_DOMAIN: &[u8] = b"tlsvpn handshake response authentication v1\x00";
+
+fn verify_server_response_proof(proof_hex: &str, raw_json: &[u8], exporter: &[u8]) -> bool {
+    if exporter.len() != 32 || proof_hex.len() != 64 {
+        return false;
+    }
+    let proof = match hex::decode(proof_hex) {
+        Ok(v) if v.len() == 32 => v,
+        _ => return false,
+    };
+    let needle = format!("\"server_proof\":\"{}\"", proof_hex);
+    let replacement = b"\"server_proof\":\"\"";
+    let Some(pos) = raw_json.windows(needle.len()).position(|w| w == needle.as_bytes()) else {
+        return false;
+    };
+    if raw_json.windows(needle.len()).skip(pos + 1).any(|w| w == needle.as_bytes()) {
+        return false;
+    }
+    let mut unsigned = Vec::with_capacity(raw_json.len());
+    unsigned.extend_from_slice(&raw_json[..pos]);
+    unsigned.extend_from_slice(replacement);
+    unsigned.extend_from_slice(&raw_json[pos + needle.len()..]);
+    let mut mac = match <Hmac<Sha256> as Mac>::new_from_slice(exporter) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    mac.update(SERVER_RESPONSE_PROOF_DOMAIN);
+    mac.update(&unsigned);
+    mac.verify_slice(&proof).is_ok()
 }
 
 fn is_false(v: &bool) -> bool {
@@ -336,7 +369,7 @@ impl ProbeScanner {
                 return Ok(None);
             }
             match reader.read(&mut tmp) {
-                Ok(0) => return Ok(None),
+                Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "peer closed TLS stream")),
                 Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
                 // 读超时周期唤醒：返回 Ok(None) 让主循环发一次 keepalive 再重试，
                 // 否则 probe 阻塞在数据帧等待中无法保活，服务端读超时会判死。
@@ -350,6 +383,25 @@ impl ProbeScanner {
             }
         }
     }
+}
+
+fn write_all_nonblocking<W: Write>(writer: &mut W, mut data: &[u8]) -> std::io::Result<()> {
+    while !data.is_empty() {
+        match writer.write(data) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "TLS writer made no progress",
+                ));
+            }
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn main() {
@@ -574,7 +626,7 @@ fn main() {
     let client_id =
         uuid::Uuid::new_v5(&ns, format!("{}{}", mac.to_lowercase(), psk).as_bytes()).to_string();
     let req = HandshakeReq {
-        protocol_version: 5,
+        protocol_version: 6,
         client_instance: "interop-probe-instance-00000001".into(),
         conn_id: uuid::Uuid::new_v4().to_string(),
         client_id: client_id.clone(),
@@ -596,6 +648,8 @@ fn main() {
     append_padded_frame(&mut out, 0, &req_json, None);
     tls.write_all(&out)
         .unwrap_or_else(|e| fail(&format!("write req: {}", e)));
+    tls.flush()
+        .unwrap_or_else(|e| fail(&format!("flush req: {}", e)));
 
     let mut scanner = ProbeScanner::new();
     let resp_data = scanner
@@ -607,11 +661,20 @@ fn main() {
     if !resp.success {
         fail(&format!("handshake rejected: {}", resp.message));
     }
-    if resp.protocol_version != Some(5) || resp.session_epoch.unwrap_or(0) == 0 {
+    if resp.protocol_version != Some(6) || resp.session_epoch.unwrap_or(0) == 0 {
         fail(&format!(
-            "server lacks protocol-v5 key epochs: version={:?} epoch={:?}",
+            "server lacks protocol-v6 authenticated key epochs: version={:?} epoch={:?}",
             resp.protocol_version, resp.session_epoch
         ));
+    }
+    let mut response_exporter = [0u8; 32];
+    tls.conn.export_keying_material(
+        &mut response_exporter,
+        SERVER_RESPONSE_PROOF_LABEL,
+        None,
+    ).unwrap_or_else(|e| fail(&format!("export server response proof key: {}", e)));
+    if !verify_server_response_proof(&resp.server_proof, &resp_data.0, &response_exporter) {
+        fail("server handshake response authentication failed");
     }
     println!(
         "RESP: success={} enc_algo={:?} enc_salt={} enc_salt2={} fec_group={:?} session={:?} ipv4={}",
@@ -669,6 +732,8 @@ fn main() {
                 append_padded_frame(&mut fb, (i + 1) as u32, &payload, ic_tx.as_ref());
                 tls.write_all(&fb)
                     .unwrap_or_else(|e| fail(&format!("write data: {}", e)));
+                tls.flush()
+                    .unwrap_or_else(|e| fail(&format!("flush data: {}", e)));
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
@@ -794,7 +859,9 @@ fn main() {
     // 读超时周期唤醒阻塞读：probe 等待数据帧（服务端单客户端模式不回显）期间
     // 仍能每轮发送 keepalive，避免服务端读超时判死（对齐 Go probe 行为）。
     // 仅在握手完成后设置，避免中断握手读。
-    let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(500)));
+    tls.sock
+        .set_nonblocking(true)
+        .unwrap_or_else(|e| fail(&format!("set probe socket nonblocking: {}", e)));
     let deadline = Instant::now() + Duration::from_secs(timeout_sec);
     let mut got_frames = 0usize;
     let mut got_parity = 0usize;
@@ -843,13 +910,24 @@ fn main() {
                 if Instant::now() > deadline {
                     break;
                 }
+                std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => fail(&format!("read loop: {}", e)),
         }
         if last_keepalive.elapsed() > Duration::from_secs(2) {
             let mut kb = Vec::new();
             append_padded_frame(&mut kb, 0, &[], None);
-            tls.write_all(&kb).ok();
+            write_all_nonblocking(&mut tls, &kb)
+                .unwrap_or_else(|e| fail(&format!("write keepalive: {}", e)));
+            loop {
+                match tls.flush() {
+                    Ok(()) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => fail(&format!("flush keepalive: {}", e)),
+                }
+            }
             last_keepalive = Instant::now();
         }
     }
