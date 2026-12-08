@@ -558,8 +558,8 @@ mod tests {
         let tx = crate::crypto::InnerCipher::gcm("batch-padding-test", &salt).unwrap();
         let rx = crate::crypto::InnerCipher::gcm("batch-padding-test", &salt).unwrap();
         let mut stream = Vec::new();
-        let first = append_unpadded_frame(&mut stream, 1, &vec![0x31; 4990], Some(&tx));
-        let second = append_unpadded_frame(&mut stream, 2, &vec![0x52; 4990], Some(&tx));
+        let first = append_unpadded_frame(&mut stream, 1, &vec![0x31; 4800], Some(&tx));
+        let second = append_unpadded_frame(&mut stream, 2, &vec![0x52; 4800], Some(&tx));
         // Probe/control traffic can be appended after data frames in the same TLS batch.
         append_padded_frame_with_limit(&mut stream, 0, b"probe", None, 1);
         let first_header = stream[first..first + HEADER_SIZE].to_vec();
@@ -576,16 +576,18 @@ mod tests {
         let mut cursor = std::io::Cursor::new(stream);
         let (mut a, seq_a) = scanner.read_frame(&mut cursor).unwrap().unwrap();
         assert_eq!(seq_a, 1);
-        let a_len = rx.open_in_place(&mut a, seq_a, a.len() as u32, scanner.last_pad_len).unwrap().len();
+        let a_wire_len = a.len() as u32;
+        let a_len = rx.open_in_place(&mut a, seq_a, a_wire_len, scanner.last_pad_len).unwrap().len();
         a.truncate(a_len);
-        assert_eq!(a, vec![0x31; 4990]);
+        assert_eq!(a, vec![0x31; 4800]);
         release_frame_vec(a);
 
         let (mut b, seq_b) = scanner.read_frame(&mut cursor).unwrap().unwrap();
         assert_eq!(seq_b, 2);
-        let b_len = rx.open_in_place(&mut b, seq_b, b.len() as u32, scanner.last_pad_len).unwrap().len();
+        let b_wire_len = b.len() as u32;
+        let b_len = rx.open_in_place(&mut b, seq_b, b_wire_len, scanner.last_pad_len).unwrap().len();
         b.truncate(b_len);
-        assert_eq!(b, vec![0x52; 4990]);
+        assert_eq!(b, vec![0x52; 4800]);
         release_frame_vec(b);
 
         let (probe, probe_seq) = scanner.read_frame(&mut cursor).unwrap().unwrap();
