@@ -78,6 +78,7 @@ The client sends a JSON object with these fields:
 | Field | Type | Meaning |
 |---|---|---|
 | `protocol_version` | integer | MUST equal `6`. |
+| `server_proof` | string | Mandatory 32-byte HMAC-SHA256 over the exact response JSON with this field empty. |
 | `client_instance` | string | Process-instance identity; a changed instance establishes a new session epoch. |
 | `conn_id` | string | Diagnostic UUID identifying one physical connection. |
 | `client_id` | string | Stable logical client UUID derived from authenticated identity inputs. |
@@ -98,7 +99,7 @@ The client sends a JSON object with these fields:
 | `session_token` | string | Random existing-session possession token, encoded as 64 hex characters. |
 | `peer_info` | object | Diagnostic peer metadata only. |
 
-The server MUST require exact v3 and exact configured inner-encryption compatibility. An invalid FEC request is rejected rather than silently clamped to another wire value.
+The server MUST require exact v6 and exact configured inner-encryption compatibility. An invalid FEC request is rejected rather than silently clamped to another wire value.
 
 ## 5. Handshake response
 
