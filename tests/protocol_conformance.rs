@@ -536,6 +536,7 @@ fn full_tls_info_shape() -> TlsHandshakeInfoShape {
 
 #[derive(serde::Serialize, Default)]
 struct HandshakeRespShape {
+    server_proof: String,
     #[serde(skip_serializing_if = "is_zero_i64")]
     protocol_version: i64,
     #[serde(skip_serializing_if = "is_zero_u64")]
@@ -729,7 +730,8 @@ fn test_golden_handshake_keys_match_rust() {
         ..Default::default()
     };
     let resp_full = HandshakeRespShape {
-        protocol_version: 3,
+        server_proof: "proof".into(),
+        protocol_version: 6,
         session_epoch: 1,
         success: true,
         message: "OK".into(),
