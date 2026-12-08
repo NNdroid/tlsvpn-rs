@@ -301,7 +301,7 @@ fn test_protocol_v3_typed_controls_match_go() {
     // control_frames 是 v3 引入的 typed-control 家族契约（含 v5 的 0x07
     // active-paths）。golden 的 version 号随协议演进递增，这里锁定当前协议
     // v5，与 Go 端 protocolVersion 一致；升级时需同步更新。
-    assert_eq!(g.version, 5, "Go golden contract must be current protocol v5");
+    assert_eq!(g.version, 6, "Go golden contract must be current protocol v6");
     let controls: std::collections::HashMap<_, _> = g
         .control_frames
         .iter()
