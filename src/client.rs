@@ -2992,26 +2992,47 @@ fn tls_exchange_resp(
                     continue; // 空帧（心跳）不是握手响应
                 }
                 let parsed = serde_json::from_slice::<HandshakeResp>(&data);
-                release_frame_vec(data);
                 if let Ok(r) = parsed {
                     if r.success {
+                        let mut response_exporter = [0u8; crate::crypto::PSK_PROOF_LEN];
+                        if let Err(e) = tls.export_keying_material(
+                            &mut response_exporter,
+                            crate::crypto::SERVER_RESPONSE_PROOF_LABEL,
+                            None,
+                        ) {
+                            release_frame_vec(data);
+                            *ci.last_error.lock() = format!("export TLS keying material for server response proof: {}", e);
+                            return None;
+                        }
+                        if !crate::crypto::verify_server_response_proof(
+                            &r.server_proof,
+                            &data,
+                            &response_exporter,
+                        ) {
+                            release_frame_vec(data);
+                            *ci.last_error.lock() = "server handshake response authentication failed".into();
+                            return None;
+                        }
                         debug!(
-							"[Conn {}] <= handshake response session={} proto={} epoch={} fec={}/{} enc={}/{} token_present={}",
-							conn_index,
-							r.session_id,
-							r.protocol_version,
-							r.session_epoch,
-							r.fec,
-							r.fec_group,
-							r.encrypt,
-							r.enc_algo,
-							!r.session_token.is_empty()
-						);
+                            "[Conn {}] <= authenticated handshake response session={} proto={} epoch={} fec={}/{} enc={}/{} token_present={}",
+                            conn_index,
+                            r.session_id,
+                            r.protocol_version,
+                            r.session_epoch,
+                            r.fec,
+                            r.fec_group,
+                            r.encrypt,
+                            r.enc_algo,
+                            !r.session_token.is_empty()
+                        );
+                        release_frame_vec(data);
                         return Some(r);
                     }
+                    release_frame_vec(data);
                     *ci.last_error.lock() = "handshake rejected".into();
                     return None;
                 }
+                release_frame_vec(data);
             }
             Ok(None) => {
                 // 需要更多数据：读 socket
