@@ -117,7 +117,6 @@ pub struct TLSHandshakeInfo {
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default)]
 pub struct HandshakeResp {
     // Always present; the empty value is used only while computing the response MAC.
-    #[serde(default)]
     pub server_proof: String,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub protocol_version: i64,
