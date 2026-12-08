@@ -158,7 +158,7 @@ pub fn pad_stream_batch_tail(
     buf.extend_from_slice(&0u32.to_be_bytes());
     let offset = RNG.with(|rng| rng.borrow_mut().gen_range(0, PADDING_CACHE.len() - pad_len));
     buf.extend_from_slice(&PADDING_CACHE[offset..offset + pad_len]);
-    frame_overhead + pad_len
+    pad_len
 }
 
 pub struct FrameScanner {
@@ -568,8 +568,8 @@ mod tests {
 
         let before = stream.len();
         let added = pad_stream_batch_tail(&mut stream, Some(second), mss_padding_record_limit(1440));
-        assert!(added >= HEADER_SIZE);
-        assert!(added - HEADER_SIZE <= stream_padding_budget(before));
+        assert!(added > 0 && added <= stream_padding_budget(before));
+        assert_eq!(stream.len(), before + HEADER_SIZE + added);
         assert_eq!(&stream[first..first + HEADER_SIZE], first_header.as_slice());
         assert_eq!(&stream[second..second + HEADER_SIZE], second_header.as_slice());
 
