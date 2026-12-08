@@ -50,7 +50,7 @@ pub const PSK_PROOF_LEN: usize = 32;
 /// Dedicated TLS exporter label for authenticating successful HandshakeResp messages.
 pub const SERVER_RESPONSE_PROOF_LABEL: &[u8] = b"tlsvpn server response proof v1";
 
-const SERVER_RESPONSE_PROOF_DOMAIN: &[u8] = b"tlsvpn handshake response authentication v1\\x00";
+const SERVER_RESPONSE_PROOF_DOMAIN: &[u8] = b"tlsvpn handshake response authentication v1\x00";
 
 /// Compute HMAC-SHA256 over the exact unsigned response JSON bytes.
 pub fn server_response_proof_hex(unsigned_json: &[u8], exporter: &[u8]) -> Result<String, String> {
@@ -74,8 +74,8 @@ pub fn verify_server_response_proof(proof_hex: &str, raw_json: &[u8], exporter: 
         Ok(v) if v.len() == 32 => v,
         _ => return false,
     };
-    let needle = format!("\\\"server_proof\\\":\\\"{}\\\"", proof_hex);
-    let replacement = b"\\\"server_proof\\\":\\\"\\\"";
+    let needle = format!("\"server_proof\":\"{}\"", proof_hex);
+    let replacement = b"\"server_proof\":\"\"";
     let Some(pos) = raw_json.windows(needle.len()).position(|w| w == needle.as_bytes()) else {
         return false;
     };
