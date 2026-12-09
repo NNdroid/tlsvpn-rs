@@ -211,7 +211,7 @@ jobs:
       uses: actions/checkout@v4
       with:
         repository: NNdroid/tlsvpn
-        # Temporary RX queue/TAP latency instrumentation for PR #86 diagnostics.
+        # Temporary RX queue/TAP latency instrumentation for PR #86 diagnostics (Go fix add267259896d).
         ref: diag/rx-tap-delivery-latency
         path: go-impl
 
