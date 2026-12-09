@@ -311,6 +311,34 @@ traceroute_check() {
 #   3. with >= 2 participating paths, none may hold > 80% of the bytes; a lone
 #      active path is the scheduler's deliberate low-demand concentration.
 # ---------------------------------------------------------------------------
+runtime_diag() {
+  local ns="$1" role="$2"
+  ip netns exec "$ns" python3 - "$WEB_ADDR" "$WEB_AUTH" "$role" <<'PY'
+import base64, json, sys, time, urllib.request
+addr, auth, role = sys.argv[1:]
+req = urllib.request.Request(
+    "http://" + addr + "/api/stats",
+    headers={"Authorization": "Basic " + base64.b64encode(auth.encode()).decode()},
+)
+last = None
+for _ in range(20):
+    try:
+        with urllib.request.urlopen(req, timeout=0.5) as response:
+            data = json.load(response)
+        break
+    except Exception as exc:
+        last = exc
+        time.sleep(0.05)
+else:
+    print(f"[netperf] runtime stats unavailable for {role}: {last}")
+    raise SystemExit(0)
+keys = ("mode", "live_conns", "reorder", "drop_breakdown", "dropped_frames",
+        "tap_write_errors", "fec", "sessions", "server_conns", "conns")
+snapshot = {key: data.get(key) for key in keys if key in data}
+print("[netperf] runtime stats " + role + ": " + json.dumps(snapshot, sort_keys=True))
+PY
+}
+
 scheduler_diag() {
   local direction="$1" ns role
   [[ "$PERF_CONNS" -gt 1 ]] || return 0
@@ -598,6 +626,10 @@ run_group() {
     ip netns exec "$NS_CLI" ip -s link show "$TAP_CLI" 2>&1 | sed 's/^/[netperf]     /' || true
     log "--- server TAP counters after ping/traceroute failure ---"
     ip netns exec "$NS_SRV" ip -s link show "$TAP_SRV" 2>&1 | sed 's/^/[netperf]     /' || true
+    log "--- client runtime reorder/scheduler counters ---"
+    runtime_diag "$NS_CLI" client || true
+    log "--- server runtime reorder/scheduler counters ---"
+    runtime_diag "$NS_SRV" server || true
     log "--- client log tail after ping/traceroute failure ---"
     tail -80 "$SRV_DIR/cli.log" 2>/dev/null | sed 's/^/[netperf]     /' || true
     log "--- server log tail after ping/traceroute failure ---"
