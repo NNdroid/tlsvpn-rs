@@ -211,7 +211,8 @@ jobs:
       uses: actions/checkout@v4
       with:
         repository: NNdroid/tlsvpn
-        ref: main
+        # Temporary RX queue/TAP latency instrumentation for PR #86 diagnostics.
+        ref: diag/rx-tap-delivery-latency
         path: go-impl
 
     - name: Record the Go commit this run builds
@@ -249,6 +250,7 @@ jobs:
         BIN_SRV="${{ github.workspace }}/dist/tlsvpn"
         BIN_CLI="${{ github.workspace }}/go-impl/bin/tlsvpn_linux_amd64"
         FLAVOR_SRV=rs FLAVOR_CLI=go
+        TLSVPN_RX_DIAG=1
         bash scripts/netperf_retry.sh bash scripts/net_perf_test.sh
 
     - name: go_srv <- rs_cli (cross-language)
