@@ -23,7 +23,7 @@ run_case() {
       TLSVPN_PORT_DISPATCH=0 \
       TLSVPN_TX_BATCH_SIZE=8 TLSVPN_RX_BATCH_SIZE=16 TLSVPN_RX_BYPASS=1 PERF_CONNS=1 \
       PERF_LATENCY=1 IPERF_SECONDS="$seconds" BIN_SRV="$srv_bin" BIN_CLI="$cli_bin" \
-      FLAVOR_SRV="$srv" FLAVOR_CLI="$cli" timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" "$@" bash scripts/net_perf_test.sh 2>&1 | tee -a "$log"
+      FLAVOR_SRV="$srv" FLAVOR_CLI="$cli" "$@" timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh 2>&1 | tee -a "$log"
     rc=${PIPESTATUS[0]}
     set -e
     if grep -Fq '[netperf] SKIP:' "$log"; then
