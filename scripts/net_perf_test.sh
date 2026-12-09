@@ -254,24 +254,40 @@ route_path_check() {
 # ---------------------------------------------------------------------------
 ping_check() {
   local label="$1" target="$2" v6="$3"
-  local warmup out loss avg
-  # A fresh TAP route can need a short neighbor/queue warm-up. Keep it
-  # separate from the measured sample and retain its output for diagnostics.
+  local warmup="" warmup_attempt=0 out loss avg
+  # Do not start the measured sample until neighbor discovery has actually
+  # completed. A fixed two-packet warm-up is shorter than Linux's ARP retry
+  # interval on a cold TAP route, so every measured packet can otherwise be
+  # lost while the kernel is still resolving the gateway MAC.
+  for attempt in {1..10}; do
+    if [[ "$v6" == "v6" ]]; then
+      warmup=$(ip netns exec "$NS_CLI" ping -6 -n -c 1 -W 1 "$target" 2>&1) || true
+    else
+      warmup=$(ip netns exec "$NS_CLI" ping -n -c 1 -W 1 "$target" 2>&1) || true
+    fi
+    if echo "$warmup" | grep -Eq '1 packets transmitted, 1 received'; then
+      warmup_attempt=$attempt
+      break
+    fi
+    sleep 0.2
+  done
+  if [[ "$warmup_attempt" -eq 0 ]]; then
+    log "ping $label neighbor warm-up did not receive a reply after 10 attempts:"
+    echo "$warmup" | sed 's/^/[netperf]     /'
+    fail "ping $label ($target): gateway did not answer during neighbor warm-up"
+    return
+  fi
   if [[ "$v6" == "v6" ]]; then
-    warmup=$(ip netns exec "$NS_CLI" ping -6 -n -c 2 -i 0.2 -W 1 "$target" 2>&1) || true
     out=$(ip netns exec "$NS_CLI" ping -6 -n -c 10 -i 0.2 -W 1 "$target" 2>&1) || true
   else
-    warmup=$(ip netns exec "$NS_CLI" ping -n -c 2 -i 0.2 -W 1 "$target" 2>&1) || true
     out=$(ip netns exec "$NS_CLI" ping -n -c 10 -i 0.2 -W 1 "$target" 2>&1) || true
   fi
-  loss=$(echo "$out" | grep -oE '[0-9]+(\.[0-9]+)?% packet loss' | grep -oE '^[0-9]+(\.[0-9]+)?')
+  loss=$(echo "$out" | grep -oE '[0-9]+(\\.[0-9]+)?% packet loss' | grep -oE '^[0-9]+(\\.[0-9]+)?')
   avg=$(echo "$out" | grep -oE '= [0-9.]+/[0-9.]+/[0-9.]+' | head -1 | cut -d/ -f2)
   if [[ "${loss:-100}" == "0" || "${loss:-100}" == "0.0" ]]; then
-    ok "ping $label ($target): 0% loss, avg ${avg:-?} ms (2-packet warm-up)"
+    ok "ping $label ($target): 0% loss, avg ${avg:-?} ms (neighbor resolved on attempt $warmup_attempt)"
   else
-    log "ping $label warm-up output:"
-    echo "$warmup" | sed 's/^/[netperf]     /'
-    log "ping $label measured output:"
+    log "ping $label measured output (neighbor resolved on attempt $warmup_attempt):"
     echo "$out" | sed 's/^/[netperf]     /'
     fail "ping $label ($target): loss ${loss:-?}%"
   fi
