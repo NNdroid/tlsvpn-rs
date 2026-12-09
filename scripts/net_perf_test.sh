@@ -126,16 +126,18 @@ fi
 PSK="${PSK:-$(openssl rand -hex 16)}"
 
 # Best-effort optional tools (root can apt-install; ignore failures).
-if ! command -v iperf3 >/dev/null 2>&1 || ! command -v traceroute >/dev/null 2>&1; then
+if ! command -v iperf3 >/dev/null 2>&1 || ! command -v traceroute >/dev/null 2>&1 || ! command -v tcpdump >/dev/null 2>&1; then
   apt-get update -qq >/dev/null 2>&1 || true
-  apt-get install -y -qq iperf3 traceroute >/dev/null 2>&1 || true
+  apt-get install -y -qq iperf3 traceroute tcpdump >/dev/null 2>&1 || true
 fi
 HAVE_IPERF=$(command -v iperf3 || true)
 HAVE_TRACEROUTE=$(command -v traceroute || true)
+HAVE_TCPDUMP=$(command -v tcpdump || true)
 HAVE_AWK=$(command -v awk || true)
 
 SRV_DIR=""
 PIDS=()
+CAPTURE_PIDS=()
 
 # Generate a JSON config for either implementation — both are config-file-only
 # since 2026-09-19 (their command-line flags were removed; launch with -c),
@@ -160,6 +162,8 @@ impl_config() {
 }
 
 cleanup() {
+  for p in "${CAPTURE_PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done
+  for p in "${CAPTURE_PIDS[@]:-}"; do wait "$p" 2>/dev/null || true; done
   if [[ -n "${PERF_PROFILE_DIR:-}" && -d "$SRV_DIR" ]]; then
     mkdir -p "$PERF_PROFILE_DIR"
     cp "$SRV_DIR"/*.log "$PERF_PROFILE_DIR/" 2>/dev/null || true
@@ -538,6 +542,38 @@ JSONEOF
   fi
 }
 
+# Capture ICMP at both TAP boundaries with explicit ingress/egress direction.
+# This distinguishes a frame lost before server TAP, inside server egress, or
+# after client tunnel receive without relying on aggregate interface counters.
+start_tap_icmp_capture() {
+  [[ -n "$HAVE_TCPDUMP" ]] || { log "tcpdump unavailable; TAP packet capture skipped"; return 0; }
+  local side ns dev direction
+  for side in client server; do
+    if [[ "$side" == "client" ]]; then ns="$NS_CLI"; dev="$TAP_CLI"; else ns="$NS_SRV"; dev="$TAP_SRV"; fi
+    for direction in in out; do
+      ip netns exec "$ns" tcpdump -Q "$direction" -i "$dev" -nn -tt -l 'icmp or icmp6' \
+        >"$SRV_DIR/${side}-tap-${direction}.log" 2>&1 &
+      CAPTURE_PIDS+=($!)
+    done
+  done
+  sleep 0.1
+}
+
+stop_tap_icmp_capture() {
+  for p in "${CAPTURE_PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done
+  for p in "${CAPTURE_PIDS[@]:-}"; do wait "$p" 2>/dev/null || true; done
+  CAPTURE_PIDS=()
+}
+
+log_tap_icmp_capture() {
+  local file
+  for file in "$SRV_DIR"/{client,server}-tap-{in,out}.log; do
+    [[ -f "$file" ]] || continue
+    log "--- $(basename "$file") ---"
+    sed 's/^/[netperf]     /' "$file" | tail -80
+  done
+}
+
 # ---------------------------------------------------------------------------
 # One full group = server + client (real TAP) + all checks.
 # ---------------------------------------------------------------------------
@@ -616,12 +652,15 @@ run_group() {
   sleep 1  # let the vswitch learn MACs via first ARPs
 
   route_path_check || return 1
+  start_tap_icmp_capture
   local fail_before_checks=$FAIL
   ping_check "v4 cli→gw" "$GW_V4" v4
   ping_check "v6 cli→gw" "$GW_V6" v6
   traceroute_check "v4" "$GW_V4" v4
   traceroute_check "v6" "$GW_V6" v6
+  stop_tap_icmp_capture
   if (( FAIL > fail_before_checks )); then
+    log_tap_icmp_capture
     log "--- client TAP counters after ping/traceroute failure ---"
     ip netns exec "$NS_CLI" ip -s link show "$TAP_CLI" 2>&1 | sed 's/^/[netperf]     /' || true
     log "--- server TAP counters after ping/traceroute failure ---"
