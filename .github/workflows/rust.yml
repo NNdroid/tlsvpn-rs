@@ -300,7 +300,7 @@ jobs:
             BIN_SRV="${{ github.workspace }}/dist/tlsvpn" \
             BIN_CLI="${{ github.workspace }}/go-impl/bin/tlsvpn_linux_amd64" \
             FLAVOR_SRV=rs FLAVOR_CLI=go PERF_CONNS="$conns" IPERF_SECONDS=1 \
-            bash scripts/net_perf_test.sh || true
+            timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh || true
         done
         # Repeat the anomalous 2-path case to separate a deterministic
         # connection-count defect from one-off TAP/ARP startup timing.
@@ -310,7 +310,7 @@ jobs:
             BIN_SRV="${{ github.workspace }}/dist/tlsvpn" \
             BIN_CLI="${{ github.workspace }}/go-impl/bin/tlsvpn_linux_amd64" \
             FLAVOR_SRV=rs FLAVOR_CLI=go PERF_CONNS=2 IPERF_SECONDS=1 \
-            bash scripts/net_perf_test.sh || true
+            timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh || true
         done
 
     - name: Single-path RX real-TAP before/after batch sweep
