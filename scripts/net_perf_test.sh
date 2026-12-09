@@ -387,13 +387,20 @@ real_payload = 1 << 20
 participating = [i for i in range(want) if assigned[i] >= real_payload]
 starved = [i for i in range(want) if active[i] and assigned[i] < real_payload]
 print(f"[netperf] scheduler {direction}/{role}: assigned={assigned} active={active} participating={participating}")
-if not participating:
-    raise SystemExit(f"adaptive scheduler has no participating path (>= {real_payload} bytes): {assigned}")
+if len(participating) != want:
+    raise SystemExit(
+        f"adaptive scheduler used {len(participating)}/{want} paths "
+        f"with >= {real_payload} payload bytes: {assigned}"
+    )
 if starved:
     raise SystemExit(f"adaptive scheduler active-but-starved paths {starved}: {assigned}")
 if len(participating) > 1:
+    # auto uses capacity-weighted WFQ, not equal-share striping. Its regression
+    # test explicitly permits up to 20:1 capacity ratios (95.24% max share).
+    # Keep a 96% ceiling to catch near-total starvation without rejecting
+    # legitimate asymmetric path capacities.
     worst = max(assigned[i] for i in participating) / sum(assigned[i] for i in participating)
-    if worst > 0.80:
+    if worst > 0.96:
         raise SystemExit(f"adaptive scheduler path monopoly {worst * 100:.1f}% among participating paths: {assigned}")
 PY
 }
