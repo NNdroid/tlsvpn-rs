@@ -322,21 +322,12 @@ jobs:
       run: |
         for conns in 1 2 4; do
           echo "=== diagnostic Rust -> Go PERF_CONNS=$conns ==="
-          sudo -E env \\
-            BIN_SRV="${{ github.workspace }}/go-impl/bin/tlsvpn_linux_amd64" \\
-            BIN_CLI="${{ github.workspace }}/dist/tlsvpn" \\
-            FLAVOR_SRV=go FLAVOR_CLI=rs PERF_CONNS="$conns" IPERF_SECONDS=1 \\
-            timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh || true
+          sudo -E env BIN_SRV="${{ github.workspace }}/go-impl/bin/tlsvpn_linux_amd64" BIN_CLI="${{ github.workspace }}/dist/tlsvpn" FLAVOR_SRV=go FLAVOR_CLI=rs PERF_CONNS="$conns" IPERF_SECONDS=1 timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh || true
         done
         for attempt in 2 3 4; do
           echo "=== repeated diagnostic Rust -> Go PERF_CONNS=4 attempt=$attempt ==="
-          sudo -E env \\
-            BIN_SRV="${{ github.workspace }}/go-impl/bin/tlsvpn_linux_amd64" \\
-            BIN_CLI="${{ github.workspace }}/dist/tlsvpn" \\
-            FLAVOR_SRV=go FLAVOR_CLI=rs PERF_CONNS=4 IPERF_SECONDS=1 \\
-            timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh || true
+          sudo -E env BIN_SRV="${{ github.workspace }}/go-impl/bin/tlsvpn_linux_amd64" BIN_CLI="${{ github.workspace }}/dist/tlsvpn" FLAVOR_SRV=go FLAVOR_CLI=rs PERF_CONNS=4 IPERF_SECONDS=1 timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh || true
         done
-
     - name: Single-path RX real-TAP before/after batch sweep
       run: |
         sudo -E env RS_BIN="${{ github.workspace }}/dist/tlsvpn" \
