@@ -338,6 +338,10 @@ jobs:
         git archive "$baseline" | tar -x -C .zcode/profile-baseline
         export CARGO_TARGET_DIR="$PWD/target/profile"
         sudo apt-get install -y linux-tools-common linux-tools-generic || true
+        # Earlier real-TAP stages run under sudo and leave this result tree
+        # root-owned. Profiling logs are tee\x27d by the unprivileged runner.
+        sudo mkdir -p perf-results/rx-real-tap
+        sudo chown -R "$(id -u):$(id -g)" perf-results/rx-real-tap
         run_profile_case() {
           local name="$1"; shift
           local log="perf-results/rx-real-tap/profile-logs/$name.log"
