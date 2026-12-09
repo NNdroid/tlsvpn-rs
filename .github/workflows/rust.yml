@@ -338,9 +338,25 @@ jobs:
         git archive "$baseline" | tar -x -C .zcode/profile-baseline
         export CARGO_TARGET_DIR="$PWD/target/profile"
         sudo apt-get install -y linux-tools-common linux-tools-generic || true
+        run_profile_case() {
+          local name="$1"; shift
+          local log="perf-results/rx-real-tap/profile-logs/$name.log"
+          mkdir -p "$(dirname "$log")"
+          "$@" 2>&1 | tee "$log"
+          if grep -Fq '[netperf] SKIP:' "$log"; then
+            echo "profile case $name skipped instead of running real TAP" >&2
+            return 1
+          fi
+          local metrics_count
+          metrics_count="$(grep -c '^VPN_METRICS ' "$log" || true)"
+          if [[ "$metrics_count" -lt 2 ]]; then
+            echo "profile case $name produced fewer than two directional VPN_METRICS samples" >&2
+            return 1
+          fi
+        }
         (cd .zcode/profile-baseline && cargo build --release --features alloc-profile)
         cp target/profile/release/tlsvpn .zcode/tlsvpn-profile-baseline
-        sudo -E env \
+        run_profile_case baseline sudo -E env \
           BIN_SRV="$PWD/.zcode/tlsvpn-profile-baseline" BIN_CLI="$PWD/.zcode/tlsvpn-profile-baseline" \
           FLAVOR_SRV=rs FLAVOR_CLI=rs PERF_CONNS=1 IPERF_SECONDS=10 PERF_LATENCY=1 \
           PERF_PROFILE_DIR="$PWD/perf-results/rx-real-tap/profile-baseline" PERF_PROFILE_CPU=0 TLSVPN_ALLOC_PROFILE=1 \
@@ -349,7 +365,7 @@ jobs:
         # introduce cache-line traffic and must not become apparent hotspots.
         cargo build --release
         for enabled in 0 1; do
-          sudo -E env \
+          run_profile_case "cpu-$enabled" sudo -E env \
             BIN_SRV="$PWD/target/profile/release/tlsvpn" BIN_CLI="$PWD/target/profile/release/tlsvpn" \
             FLAVOR_SRV=rs FLAVOR_CLI=rs PERF_CONNS=1 IPERF_SECONDS=10 PERF_LATENCY=1 \
             TLSVPN_RX_OWNED="$enabled" TLSVPN_TX_BATCH="$enabled" \
@@ -359,7 +375,7 @@ jobs:
         done
         cargo build --release --features alloc-profile
         for enabled in 0 1; do
-          sudo -E env \
+          run_profile_case "alloc-$enabled" sudo -E env \
             BIN_SRV="$PWD/target/profile/release/tlsvpn" BIN_CLI="$PWD/target/profile/release/tlsvpn" \
             FLAVOR_SRV=rs FLAVOR_CLI=rs PERF_CONNS=1 IPERF_SECONDS=10 PERF_LATENCY=1 \
             TLSVPN_RX_OWNED="$enabled" TLSVPN_TX_BATCH="$enabled" \
