@@ -558,7 +558,7 @@ start_tap_icmp_capture() {
   for side in client server; do
     if [[ "$side" == "client" ]]; then ns="$NS_CLI"; dev="$TAP_CLI"; else ns="$NS_SRV"; dev="$TAP_SRV"; fi
     for direction in in out; do
-      ip netns exec "$ns" tcpdump -Q "$direction" -i "$dev" -nn -tt -l 'icmp or icmp6' \
+      ip netns exec "$ns" tcpdump -Q "$direction" -i "$dev" -e -nn -tt -l 'arp or icmp or icmp6' \
         >"$SRV_DIR/${side}-tap-${direction}.log" 2>&1 &
       CAPTURE_PIDS+=($!)
     done
