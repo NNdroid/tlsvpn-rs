@@ -549,19 +549,17 @@ JSONEOF
   fi
 }
 
-# Capture ICMP at both TAP boundaries with explicit ingress/egress direction.
-# This distinguishes a frame lost before server TAP, inside server egress, or
-# after client tunnel receive without relying on aggregate interface counters.
+# Capture every ARP/ICMP frame on each TAP without tcpdump -Q direction
+# filtering. Linux TAP direction metadata is not a reliable proxy for the
+# userspace/kernel boundary across all drivers; the old -Q filters hid replies.
 start_tap_icmp_capture() {
   [[ -n "$HAVE_TCPDUMP" ]] || { log "tcpdump unavailable; TAP packet capture skipped"; return 0; }
-  local side ns dev direction
+  local side ns dev
   for side in client server; do
     if [[ "$side" == "client" ]]; then ns="$NS_CLI"; dev="$TAP_CLI"; else ns="$NS_SRV"; dev="$TAP_SRV"; fi
-    for direction in in out; do
-      ip netns exec "$ns" tcpdump -Q "$direction" -i "$dev" -e -nn -tt -l 'arp or icmp or icmp6' \
-        >"$SRV_DIR/${side}-tap-${direction}.log" 2>&1 &
-      CAPTURE_PIDS+=($!)
-    done
+    ip netns exec "$ns" tcpdump -i "$dev" -e -nn -tt -l 'arp or icmp or icmp6' \
+      >"$SRV_DIR/${side}-tap.log" 2>&1 &
+    CAPTURE_PIDS+=($!)
   done
   sleep 0.1
 }
@@ -574,7 +572,7 @@ stop_tap_icmp_capture() {
 
 log_tap_icmp_capture() {
   local file
-  for file in "$SRV_DIR"/{client,server}-tap-{in,out}.log; do
+  for file in "$SRV_DIR"/{client,server}-tap.log; do
     [[ -f "$file" ]] || continue
     log "--- $(basename "$file") ---"
     sed 's/^/[netperf]     /' "$file" | tail -80
