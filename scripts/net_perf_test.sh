@@ -282,7 +282,7 @@ ping_check() {
   else
     out=$(ip netns exec "$NS_CLI" ping -n -c 10 -i 0.2 -W 1 "$target" 2>&1) || true
   fi
-  loss=$(echo "$out" | grep -oE '[0-9]+(\\.[0-9]+)?% packet loss' | grep -oE '^[0-9]+(\\.[0-9]+)?')
+  loss=$(echo "$out" | grep -oE '[0-9]+(\.[0-9]+)?% packet loss' | grep -oE '^[0-9]+(\.[0-9]+)?')
   avg=$(echo "$out" | grep -oE '= [0-9.]+/[0-9.]+/[0-9.]+' | head -1 | cut -d/ -f2)
   if [[ "${loss:-100}" == "0" || "${loss:-100}" == "0.0" ]]; then
     ok "ping $label ($target): 0% loss, avg ${avg:-?} ms (neighbor resolved on attempt $warmup_attempt)"
