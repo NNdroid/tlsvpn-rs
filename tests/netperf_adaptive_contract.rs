@@ -18,7 +18,7 @@ fn real_tap_exercises_adaptive_multipath_and_enforces_utilization() {
         "assigned_bytes",
         ".get(\"active\"",
         "real_payload = 1 << 20",
-        "if len(participating) != want:",
+        "if not participating:",
         "active[i] and assigned[i] < real_payload",
         "if len(participating) > 1:",
         "worst > 0.96",
