@@ -600,7 +600,13 @@ log_tap_icmp_capture() {
   for file in "$SRV_DIR"/{client,server}-{tap,underlay}.log; do
     [[ -f "$file" ]] || continue
     log "--- $(basename "$file") ---"
-    sed 's/^/[netperf]     /' "$file" | tail -160
+    if [[ "$file" == *-underlay.log ]]; then
+      # Preserve the complete short diagnostic window: the tail can omit the
+      # TCP segments carrying the delayed ICMP replies.
+      sed 's/^/[netperf]     /' "$file"
+    else
+      sed 's/^/[netperf]     /' "$file" | tail -2000
+    fi
   done
 }
 
