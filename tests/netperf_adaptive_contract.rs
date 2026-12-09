@@ -18,10 +18,10 @@ fn real_tap_exercises_adaptive_multipath_and_enforces_utilization() {
         "assigned_bytes",
         ".get(\"active\"",
         "real_payload = 1 << 20",
-        "if not participating:",
+        "if len(participating) != want:",
         "active[i] and assigned[i] < real_payload",
         "if len(participating) > 1:",
-        "worst > 0.80",
+        "worst > 0.96",
     ] {
         assert!(
             script.contains(marker),
