@@ -42,7 +42,7 @@ echo "[crypto-ab] probing runner capability with go/go"
 set +e
 env BIN_SRV="$GO_BIN" BIN_CLI="$GO_BIN" FLAVOR_SRV=go FLAVOR_CLI=go \
   PERF_CONNS=1 PERF_LATENCY=0 IPERF_SECONDS=1 \
-  bash scripts/net_perf_test.sh 2>&1 | tee "$probe_log"
+  timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh 2>&1 | tee "$probe_log"
 set -e
 if grep -Fq '[netperf] SKIP:' "$probe_log"; then
   echo 'CRYPTO_AB SKIP; runner cannot produce performance evidence' | tee "$out/SKIP.txt"
@@ -150,7 +150,7 @@ run_case_once() {
     TLSVPN_TX_BATCH_SIZE=8 TLSVPN_RX_BATCH_SIZE=16 TLSVPN_RX_BYPASS=1 \
     PERF_CONNS="$conns" PERF_LATENCY=1 IPERF_SECONDS="$seconds" \
     BIN_SRV="$srv_bin" BIN_CLI="$cli_bin" FLAVOR_SRV="$srv" FLAVOR_CLI="$cli" \
-    bash scripts/net_perf_test.sh 2>&1 | tee -a "$log"
+    timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh 2>&1 | tee -a "$log"
   local rc=${PIPESTATUS[0]}
   set -e
   if grep -Fq '[netperf] SKIP:' "$log"; then

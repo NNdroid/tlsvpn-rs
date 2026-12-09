@@ -195,6 +195,7 @@ jobs:
   # a privileged self-hosted runner to execute the checks for real.
   net-perf:
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     steps:
     - uses: actions/checkout@v4
 
@@ -285,6 +286,33 @@ jobs:
         test "${{ steps.netperf_go_rs.outcome }}" = success
         test "${{ steps.netperf_go_go.outcome }}" = success
 
+    # The 4-path matrix is the release gate. If Go -> Rust fails, collect a
+    # connection-count control at 1/2/4 paths with short throughput samples.
+    # This distinguishes a single-path interoperability defect from a
+    # multipath ordering/scheduling regression without masking the gate above.
+    - name: Diagnose Go client to Rust server by connection count
+      if: always() && steps.netperf_rs_go.outcome != 'success'
+      continue-on-error: true
+      run: |
+        for conns in 1 2 4; do
+          echo "=== diagnostic Go -> Rust PERF_CONNS=$conns ==="
+          sudo -E env \
+            BIN_SRV="${{ github.workspace }}/dist/tlsvpn" \
+            BIN_CLI="${{ github.workspace }}/go-impl/bin/tlsvpn_linux_amd64" \
+            FLAVOR_SRV=rs FLAVOR_CLI=go PERF_CONNS="$conns" IPERF_SECONDS=1 \
+            timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh || true
+        done
+        # Repeat the anomalous 2-path case to separate a deterministic
+        # connection-count defect from one-off TAP/ARP startup timing.
+        for attempt in 2 3 4; do
+          echo "=== repeated diagnostic Go -> Rust PERF_CONNS=2 attempt=$attempt ==="
+          sudo -E env \
+            BIN_SRV="${{ github.workspace }}/dist/tlsvpn" \
+            BIN_CLI="${{ github.workspace }}/go-impl/bin/tlsvpn_linux_amd64" \
+            FLAVOR_SRV=rs FLAVOR_CLI=go PERF_CONNS=2 IPERF_SECONDS=1 \
+            timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh || true
+        done
+
     - name: Single-path RX real-TAP before/after batch sweep
       run: |
         sudo -E env RS_BIN="${{ github.workspace }}/dist/tlsvpn" \
@@ -311,31 +339,54 @@ jobs:
         git archive "$baseline" | tar -x -C .zcode/profile-baseline
         export CARGO_TARGET_DIR="$PWD/target/profile"
         sudo apt-get install -y linux-tools-common linux-tools-generic || true
+        # Earlier real-TAP stages run under sudo and leave this result tree
+        # root-owned. Profiling logs are tee\x27d by the unprivileged runner.
+        sudo mkdir -p perf-results/rx-real-tap
+        sudo chown -R "$(id -u):$(id -g)" perf-results/rx-real-tap
+        run_profile_case() {
+          local name="$1"; shift
+          local log="perf-results/rx-real-tap/profile-logs/$name.log"
+          mkdir -p "$(dirname "$log")"
+          "$@" 2>&1 | tee "$log"
+          if grep -Fq '[netperf] SKIP:' "$log"; then
+            echo "profile case $name skipped instead of running real TAP" >&2
+            return 1
+          fi
+          local metrics_count
+          metrics_count="$(grep -c '^VPN_METRICS ' "$log" || true)"
+          if [[ "$metrics_count" -lt 2 ]]; then
+            echo "profile case $name produced fewer than two directional VPN_METRICS samples" >&2
+            return 1
+          fi
+        }
         (cd .zcode/profile-baseline && cargo build --release --features alloc-profile)
         cp target/profile/release/tlsvpn .zcode/tlsvpn-profile-baseline
-        BIN_SRV="$PWD/.zcode/tlsvpn-profile-baseline" BIN_CLI="$PWD/.zcode/tlsvpn-profile-baseline" \
+        run_profile_case baseline sudo -E env \
+          BIN_SRV="$PWD/.zcode/tlsvpn-profile-baseline" BIN_CLI="$PWD/.zcode/tlsvpn-profile-baseline" \
           FLAVOR_SRV=rs FLAVOR_CLI=rs PERF_CONNS=1 IPERF_SECONDS=10 PERF_LATENCY=1 \
           PERF_PROFILE_DIR="$PWD/perf-results/rx-real-tap/profile-baseline" PERF_PROFILE_CPU=0 TLSVPN_ALLOC_PROFILE=1 \
-          sudo -E bash scripts/net_perf_test.sh
+          bash scripts/net_perf_test.sh
         # CPU stacks come from an uninstrumented binary: allocation counters
         # introduce cache-line traffic and must not become apparent hotspots.
         cargo build --release
         for enabled in 0 1; do
-          BIN_SRV="$PWD/target/profile/release/tlsvpn" BIN_CLI="$PWD/target/profile/release/tlsvpn" \
+          run_profile_case "cpu-$enabled" sudo -E env \
+            BIN_SRV="$PWD/target/profile/release/tlsvpn" BIN_CLI="$PWD/target/profile/release/tlsvpn" \
             FLAVOR_SRV=rs FLAVOR_CLI=rs PERF_CONNS=1 IPERF_SECONDS=10 PERF_LATENCY=1 \
             TLSVPN_RX_OWNED="$enabled" TLSVPN_TX_BATCH="$enabled" \
             TLSVPN_RX_COMPACT="$enabled" TLSVPN_SWITCH_BATCH="$enabled" \
             PERF_PROFILE_DIR="$PWD/perf-results/rx-real-tap/cpu-$enabled" \
-            sudo -E bash scripts/net_perf_test.sh
+            bash scripts/net_perf_test.sh
         done
         cargo build --release --features alloc-profile
         for enabled in 0 1; do
-          BIN_SRV="$PWD/target/profile/release/tlsvpn" BIN_CLI="$PWD/target/profile/release/tlsvpn" \
+          run_profile_case "alloc-$enabled" sudo -E env \
+            BIN_SRV="$PWD/target/profile/release/tlsvpn" BIN_CLI="$PWD/target/profile/release/tlsvpn" \
             FLAVOR_SRV=rs FLAVOR_CLI=rs PERF_CONNS=1 IPERF_SECONDS=10 PERF_LATENCY=1 \
             TLSVPN_RX_OWNED="$enabled" TLSVPN_TX_BATCH="$enabled" \
             TLSVPN_RX_COMPACT="$enabled" TLSVPN_SWITCH_BATCH="$enabled" \
             PERF_PROFILE_DIR="$PWD/perf-results/rx-real-tap/profile-$enabled" PERF_PROFILE_CPU=0 TLSVPN_ALLOC_PROFILE=1 \
-            sudo -E bash scripts/net_perf_test.sh
+            bash scripts/net_perf_test.sh
         done
 
     - uses: actions/upload-artifact@v4

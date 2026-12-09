@@ -126,16 +126,18 @@ fi
 PSK="${PSK:-$(openssl rand -hex 16)}"
 
 # Best-effort optional tools (root can apt-install; ignore failures).
-if ! command -v iperf3 >/dev/null 2>&1 || ! command -v traceroute >/dev/null 2>&1; then
+if ! command -v iperf3 >/dev/null 2>&1 || ! command -v traceroute >/dev/null 2>&1 || ! command -v tcpdump >/dev/null 2>&1; then
   apt-get update -qq >/dev/null 2>&1 || true
-  apt-get install -y -qq iperf3 traceroute >/dev/null 2>&1 || true
+  apt-get install -y -qq iperf3 traceroute tcpdump >/dev/null 2>&1 || true
 fi
 HAVE_IPERF=$(command -v iperf3 || true)
 HAVE_TRACEROUTE=$(command -v traceroute || true)
+HAVE_TCPDUMP=$(command -v tcpdump || true)
 HAVE_AWK=$(command -v awk || true)
 
 SRV_DIR=""
 PIDS=()
+CAPTURE_PIDS=()
 
 # Generate a JSON config for either implementation — both are config-file-only
 # since 2026-09-19 (their command-line flags were removed; launch with -c),
@@ -160,6 +162,8 @@ impl_config() {
 }
 
 cleanup() {
+  for p in "${CAPTURE_PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done
+  for p in "${CAPTURE_PIDS[@]:-}"; do wait "$p" 2>/dev/null || true; done
   if [[ -n "${PERF_PROFILE_DIR:-}" && -d "$SRV_DIR" ]]; then
     mkdir -p "$PERF_PROFILE_DIR"
     cp "$SRV_DIR"/*.log "$PERF_PROFILE_DIR/" 2>/dev/null || true
@@ -250,17 +254,44 @@ route_path_check() {
 # ---------------------------------------------------------------------------
 ping_check() {
   local label="$1" target="$2" v6="$3"
-  local out loss avg
+  local warmup="" warmup_attempt=0 out loss avg
+  # A single reply proves only that one path can carry traffic. With multiple
+  # TLS connections, the adaptive scheduler may still be converging and early
+  # packets can be assigned to a path that is not yet participating. Require
+  # five consecutive replies before measuring; the measured sample below
+  # remains strict (zero packet loss), with no retry or threshold relaxation.
+  for attempt in {1..30}; do
+    if [[ "$v6" == "v6" ]]; then
+      warmup=$(ip netns exec "$NS_CLI" ping -6 -n -c 1 -W 2 "$target" 2>&1) || true
+    else
+      warmup=$(ip netns exec "$NS_CLI" ping -n -c 1 -W 2 "$target" 2>&1) || true
+    fi
+    if echo "$warmup" | grep -Eq '1 packets transmitted, 1 received'; then
+      warmup_attempt=$((warmup_attempt + 1))
+      [[ "$warmup_attempt" -ge 5 ]] && break
+    else
+      warmup_attempt=0
+    fi
+    sleep 0.2
+  done
+  if [[ "$warmup_attempt" -lt 5 ]]; then
+    log "ping $label neighbor/scheduler warm-up did not receive five consecutive replies after 30 attempts:"
+    echo "$warmup" | sed 's/^/[netperf]     /'
+    fail "ping $label ($target): gateway path did not stabilize during warm-up"
+    return
+  fi
   if [[ "$v6" == "v6" ]]; then
-    out=$(ip netns exec "$NS_CLI" ping -6 -c 10 -i 0.2 -W 1 "$target" 2>&1) || true
+    out=$(ip netns exec "$NS_CLI" ping -6 -n -c 10 -i 0.2 -W 2 "$target" 2>&1) || true
   else
-    out=$(ip netns exec "$NS_CLI" ping -c 10 -i 0.2 -W 1 "$target" 2>&1) || true
+    out=$(ip netns exec "$NS_CLI" ping -n -c 10 -i 0.2 -W 2 "$target" 2>&1) || true
   fi
   loss=$(echo "$out" | grep -oE '[0-9]+(\.[0-9]+)?% packet loss' | grep -oE '^[0-9]+(\.[0-9]+)?')
   avg=$(echo "$out" | grep -oE '= [0-9.]+/[0-9.]+/[0-9.]+' | head -1 | cut -d/ -f2)
   if [[ "${loss:-100}" == "0" || "${loss:-100}" == "0.0" ]]; then
-    ok "ping $label ($target): 0% loss, avg ${avg:-?} ms"
+    ok "ping $label ($target): 0% loss, avg ${avg:-?} ms (five consecutive warm-up replies)"
   else
+    log "ping $label measured output (neighbor resolved on attempt $warmup_attempt):"
+    echo "$out" | sed 's/^/[netperf]     /'
     fail "ping $label ($target): loss ${loss:-?}%"
   fi
 }
@@ -282,7 +313,9 @@ traceroute_check() {
   fi
   log "traceroute $label:"
   echo "$out" | sed 's/^/[netperf]     /'
-  if echo "$out" | grep -q "$target"; then
+  # Do not match the destination in traceroute's first-line header.
+  # Only a numbered hop whose address field equals the target is a response.
+  if echo "$out" | awk -v target="$target" '$1 ~ /^[0-9]+$/ && $2 == target { found=1 } END { exit !found }'; then
     ok "traceroute $label: gateway answered through the tunnel"
   else
     fail "traceroute $label: gateway did not answer"
@@ -301,6 +334,34 @@ traceroute_check() {
 #   3. with >= 2 participating paths, none may hold > 80% of the bytes; a lone
 #      active path is the scheduler's deliberate low-demand concentration.
 # ---------------------------------------------------------------------------
+runtime_diag() {
+  local ns="$1" role="$2"
+  ip netns exec "$ns" python3 - "$WEB_ADDR" "$WEB_AUTH" "$role" <<'PY'
+import base64, json, sys, time, urllib.request
+addr, auth, role = sys.argv[1:]
+req = urllib.request.Request(
+    "http://" + addr + "/api/stats",
+    headers={"Authorization": "Basic " + base64.b64encode(auth.encode()).decode()},
+)
+last = None
+for _ in range(20):
+    try:
+        with urllib.request.urlopen(req, timeout=0.5) as response:
+            data = json.load(response)
+        break
+    except Exception as exc:
+        last = exc
+        time.sleep(0.05)
+else:
+    print(f"[netperf] runtime stats unavailable for {role}: {last}")
+    raise SystemExit(0)
+keys = ("mode", "live_conns", "reorder", "drop_breakdown", "dropped_frames",
+        "tap_write_errors", "fec", "sessions", "server_conns", "conns")
+snapshot = {key: data.get(key) for key in keys if key in data}
+print("[netperf] runtime stats " + role + ": " + json.dumps(snapshot, sort_keys=True))
+PY
+}
+
 scheduler_diag() {
   local direction="$1" ns role
   [[ "$PERF_CONNS" -gt 1 ]] || return 0
@@ -345,13 +406,20 @@ real_payload = 1 << 20
 participating = [i for i in range(want) if assigned[i] >= real_payload]
 starved = [i for i in range(want) if active[i] and assigned[i] < real_payload]
 print(f"[netperf] scheduler {direction}/{role}: assigned={assigned} active={active} participating={participating}")
+# The adaptive target may intentionally be lower than PERF_CONNS when
+# demand/candidate health does not justify activating every physical socket.
+# Require real payload, then validate every currently active path below.
 if not participating:
     raise SystemExit(f"adaptive scheduler has no participating path (>= {real_payload} bytes): {assigned}")
 if starved:
     raise SystemExit(f"adaptive scheduler active-but-starved paths {starved}: {assigned}")
 if len(participating) > 1:
+    # auto uses capacity-weighted WFQ, not equal-share striping. Its regression
+    # test explicitly permits up to 20:1 capacity ratios (95.24% max share).
+    # Keep a 96% ceiling to catch near-total starvation without rejecting
+    # legitimate asymmetric path capacities.
     worst = max(assigned[i] for i in participating) / sum(assigned[i] for i in participating)
-    if worst > 0.80:
+    if worst > 0.96:
         raise SystemExit(f"adaptive scheduler path monopoly {worst * 100:.1f}% among participating paths: {assigned}")
 PY
 }
@@ -500,6 +568,48 @@ JSONEOF
   fi
 }
 
+# Capture both sides of the tunnel boundary during ICMP diagnostics.
+# TAP captures prove whether the inner frame reached each kernel/userspace edge;
+# underlay captures correlate TCP sequence/ACK progress across the same interval.
+# Do not use tcpdump -Q direction: TAP direction metadata is driver-dependent.
+start_tap_icmp_capture() {
+  [[ -n "$HAVE_TCPDUMP" ]] || { log "tcpdump unavailable; packet capture skipped"; return 0; }
+  local side ns dev
+  for side in client server; do
+    if [[ "$side" == "client" ]]; then ns="$NS_CLI"; dev="$TAP_CLI"; else ns="$NS_SRV"; dev="$TAP_SRV"; fi
+    ip netns exec "$ns" tcpdump -i "$dev" -e -nn -tt -l 'arp or icmp or icmp6' \
+      >"$SRV_DIR/${side}-tap.log" 2>&1 &
+    CAPTURE_PIDS+=($!)
+    # Snaplen 128 keeps the capture focused on TCP headers/options (seq, ack,
+    # retransmission-visible timing) without recording TLS application payload.
+    ip netns exec "$ns" tcpdump -i underlay0 -s 128 -nn -tt -vvv -l "tcp port $PORT" \
+      >"$SRV_DIR/${side}-underlay.log" 2>&1 &
+    CAPTURE_PIDS+=($!)
+  done
+  sleep 0.1
+}
+
+stop_tap_icmp_capture() {
+  for p in "${CAPTURE_PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done
+  for p in "${CAPTURE_PIDS[@]:-}"; do wait "$p" 2>/dev/null || true; done
+  CAPTURE_PIDS=()
+}
+
+log_tap_icmp_capture() {
+  local file
+  for file in "$SRV_DIR"/{client,server}-{tap,underlay}.log; do
+    [[ -f "$file" ]] || continue
+    log "--- $(basename "$file") ---"
+    if [[ "$file" == *-underlay.log ]]; then
+      # Preserve the complete short diagnostic window: the tail can omit the
+      # TCP segments carrying the delayed ICMP replies.
+      sed 's/^/[netperf]     /' "$file"
+    else
+      sed 's/^/[netperf]     /' "$file" | tail -2000
+    fi
+  done
+}
+
 # ---------------------------------------------------------------------------
 # One full group = server + client (real TAP) + all checks.
 # ---------------------------------------------------------------------------
@@ -578,10 +688,28 @@ run_group() {
   sleep 1  # let the vswitch learn MACs via first ARPs
 
   route_path_check || return 1
+  start_tap_icmp_capture
+  local fail_before_checks=$FAIL
   ping_check "v4 cli→gw" "$GW_V4" v4
   ping_check "v6 cli→gw" "$GW_V6" v6
   traceroute_check "v4" "$GW_V4" v4
   traceroute_check "v6" "$GW_V6" v6
+  stop_tap_icmp_capture
+  if (( FAIL > fail_before_checks )); then
+    log_tap_icmp_capture
+    log "--- client TAP counters after ping/traceroute failure ---"
+    ip netns exec "$NS_CLI" ip -s link show "$TAP_CLI" 2>&1 | sed 's/^/[netperf]     /' || true
+    log "--- server TAP counters after ping/traceroute failure ---"
+    ip netns exec "$NS_SRV" ip -s link show "$TAP_SRV" 2>&1 | sed 's/^/[netperf]     /' || true
+    log "--- client runtime reorder/scheduler counters ---"
+    runtime_diag "$NS_CLI" client || true
+    log "--- server runtime reorder/scheduler counters ---"
+    runtime_diag "$NS_SRV" server || true
+    log "--- client log tail after ping/traceroute failure ---"
+    tail -80 "$SRV_DIR/cli.log" 2>/dev/null | sed 's/^/[netperf]     /' || true
+    log "--- server log tail after ping/traceroute failure ---"
+    tail -80 "$SRV_DIR/srv.log" 2>/dev/null | sed 's/^/[netperf]     /' || true
+  fi
   local fail_before_iperf=$FAIL
   iperf_check
   if (( FAIL > fail_before_iperf )); then

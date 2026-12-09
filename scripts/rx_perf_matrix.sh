@@ -24,7 +24,7 @@ for batch in 16 32 64 128; do
       printf 'RX_REAL_TAP pair=%s batch=%s bypass=%s conns=1 fec=false\n' "$pair" "$batch" "$bypass" | tee "$log"
       TLSVPN_RX_BATCH_SIZE="$batch" TLSVPN_RX_BYPASS="$bypass" PERF_CONNS=1 \
         BIN_SRV="$srv_bin" BIN_CLI="$cli_bin" FLAVOR_SRV="$srv" FLAVOR_CLI="$cli" \
-        bash scripts/net_perf_test.sh 2>&1 | tee -a "$log"
+        timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh 2>&1 | tee -a "$log"
       if grep -Fq '[netperf] SKIP:' "$log"; then
         echo 'RX_REAL_TAP unavailable: capability/dependency gate skipped; no throughput result.' | tee "$out/SKIP.txt"
         exit 0
