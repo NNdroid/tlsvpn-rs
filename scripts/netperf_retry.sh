@@ -8,8 +8,9 @@
 set -uo pipefail
 log="$(mktemp)"
 rc=0
+case_timeout="${NETPERF_CASE_TIMEOUT:-120s}"
 for attempt in 1 2 3; do
-  "$@" 2>&1 | tee "$log"
+  timeout --signal=TERM --kill-after=10s "$case_timeout" "$@" 2>&1 | tee "$log"
   rc=${PIPESTATUS[0]}
   [[ $rc -eq 0 ]] && exit 0
   grep -Fq 'adaptive scheduler utilization gate failed' "$log" || break
