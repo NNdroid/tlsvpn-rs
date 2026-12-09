@@ -387,11 +387,11 @@ real_payload = 1 << 20
 participating = [i for i in range(want) if assigned[i] >= real_payload]
 starved = [i for i in range(want) if active[i] and assigned[i] < real_payload]
 print(f"[netperf] scheduler {direction}/{role}: assigned={assigned} active={active} participating={participating}")
-if len(participating) != want:
-    raise SystemExit(
-        f"adaptive scheduler used {len(participating)}/{want} paths "
-        f"with >= {real_payload} payload bytes: {assigned}"
-    )
+# The adaptive target may intentionally be lower than PERF_CONNS when
+# demand/candidate health does not justify activating every physical socket.
+# Require real payload, then validate every currently active path below.
+if not participating:
+    raise SystemExit(f"adaptive scheduler has no participating path (>= {real_payload} bytes): {assigned}")
 if starved:
     raise SystemExit(f"adaptive scheduler active-but-starved paths {starved}: {assigned}")
 if len(participating) > 1:
