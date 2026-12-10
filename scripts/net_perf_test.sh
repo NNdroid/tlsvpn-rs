@@ -419,6 +419,7 @@ if len(participating) > 1:
     if worst > 0.96:
         raise SystemExit(f"adaptive scheduler path monopoly {worst * 100:.1f}% during transfer: {assigned}")
 PY
+}
 
 # ---------------------------------------------------------------------------
 # iperf3: server binds the tunnel gateway IP; client tests through tunnel.
