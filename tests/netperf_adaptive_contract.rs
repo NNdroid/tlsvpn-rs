@@ -26,7 +26,7 @@ fn real_tap_exercises_adaptive_multipath_and_enforces_utilization() {
         "ping -n -i 0.2 -c 30 -W 3 -w 15",
         "icmp_seq=(\\d+)",
         "sequence == previous + 1",
-        "warmup_attempt -lt 5",
+        "if [[ \"$warmup_attempt\" -lt 5 ]]; then",
         "json.dumps({",
         "conn_id",
         "set(raw[0])",
