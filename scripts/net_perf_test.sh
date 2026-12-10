@@ -374,29 +374,38 @@ scheduler_diag() {
     python3 - "$PERF_CONNS" "$role" "$samples_file" <<'PY'
 import json, sys
 want, role, path = int(sys.argv[1]), sys.argv[2], sys.argv[3]
-samples = []
+raw = []
 with open(path, encoding="utf-8") as f:
     for line in f:
         try:
             item = json.loads(line)
-            if len(item.get("assigned", [])) == want and len(item.get("active", [])) == want:
-                samples.append(item)
+            paths = item.get("paths")
+            if isinstance(paths, dict) and len(paths) == want:
+                raw.append(paths)
         except (ValueError, TypeError):
             pass
+if len(raw) < 2:
+    raise SystemExit(f"scheduler sampler captured only {len(raw)} valid snapshots for {role}")
+# conn_id, not response-array position, identifies a physical connection.
+# Ignore incomplete snapshots and compare only the same connection set.
+ids = set(raw[0])
+samples = [p for p in raw if set(p) == ids]
 if len(samples) < 2:
-    raise SystemExit(f"scheduler sampler captured only {len(samples)} valid snapshots for {role}")
-base = samples[0]["assigned"]
-last = samples[-1]["assigned"]
-assigned = [max(0, int(last[i]) - int(base[i])) for i in range(want)]
+    raise SystemExit(f"scheduler sampler did not retain a stable {want}-path identity set for {role}")
+ordered = sorted(ids)
+base = {key: int(samples[0][key]["assigned"]) for key in ordered}
+last = {key: int(samples[-1][key]["assigned"]) for key in ordered}
+assigned = {key: max(0, last[key] - base[key]) for key in ordered}
 real_payload = 1 << 20
-active_during = [False] * want
+active_during = {key: False for key in ordered}
 for sample in samples[1:]:
-    progressed = sum(max(0, int(sample["assigned"][i]) - int(base[i])) for i in range(want))
+    progressed = sum(max(0, int(sample[key]["assigned"]) - base[key]) for key in ordered)
     if progressed >= real_payload:
-        active_during = [active_during[i] or bool(sample["active"][i]) for i in range(want)]
-participating = [i for i in range(want) if assigned[i] >= real_payload]
-starved = [i for i in range(want) if active_during[i] and assigned[i] < real_payload]
-total = sum(assigned)
+        for key in ordered:
+            active_during[key] = active_during[key] or bool(sample[key]["active"])
+participating = [key for key in ordered if assigned[key] >= real_payload]
+starved = [key for key in ordered if active_during[key] and assigned[key] < real_payload]
+total = sum(assigned.values())
 print(f"[netperf] scheduler load-sample {role}: samples={len(samples)} assigned_delta={assigned} active_during={active_during} participating={participating}")
 if total <= 0:
     raise SystemExit(f"scheduler assigned no bytes during transfer: {assigned}")
@@ -406,11 +415,10 @@ if starved:
     raise SystemExit(f"adaptive scheduler active-but-starved paths {starved}: {assigned}")
 if len(participating) > 1:
     # Capacity-weighted WFQ permits substantial asymmetry; 96% catches near-total starvation.
-    worst = max(assigned[i] for i in participating) / sum(assigned[i] for i in participating)
+    worst = max(assigned[key] for key in participating) / sum(assigned[key] for key in participating)
     if worst > 0.96:
         raise SystemExit(f"adaptive scheduler path monopoly {worst * 100:.1f}% during transfer: {assigned}")
 PY
-}
 
 # ---------------------------------------------------------------------------
 # iperf3: server binds the tunnel gateway IP; client tests through tunnel.
