@@ -27,7 +27,7 @@ fn real_tap_exercises_adaptive_multipath_and_enforces_utilization() {
         "icmp_seq=(\\d+)",
         "sequence == previous + 1",
         "warmup_attempt -lt 5",
-        "\\\"paths\\\": paths",
+        "json.dumps({",
         "conn_id",
         "set(raw[0])",
         "set(p) == ids",
