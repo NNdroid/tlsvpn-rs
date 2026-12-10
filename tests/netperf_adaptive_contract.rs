@@ -29,6 +29,8 @@ fn real_tap_exercises_adaptive_multipath_and_enforces_utilization() {
         "set(p) == ids",
         "assigned[key]",
         "if conn_id in paths:",
+        "if not isinstance(active, bool):",
+        "if not isinstance(assigned_bytes, int)",
         "len(paths) == want",
         "if len(participating) > 1:",
         "worst > 0.96",
