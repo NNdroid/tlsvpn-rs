@@ -313,6 +313,46 @@ jobs:
             timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh || true
         done
 
+    # Build the opt-in Go RX instrumentation from a pinned diagnostic commit,
+    # separate from the Go-main binary used by the release-gating matrix.
+    # This keeps temporary diagnostics out of the normal interoperability path.
+    - name: Checkout pinned Go RX diagnostic source
+      if: always() && steps.netperf_rs_go.outcome != 'success'
+      uses: actions/checkout@v4
+      with:
+        repository: NNdroid/tlsvpn
+        ref: add267259896d43333f819d4c0ef710ccff2d583
+        path: go-diag
+
+    - name: Build and run Go RX delivery diagnostics (2 paths)
+      if: always() && steps.netperf_rs_go.outcome != 'success'
+      continue-on-error: true
+      run: |
+        (cd go-diag && bash scripts/build.sh)
+        for attempt in 1 2 3; do
+          echo "=== instrumented Go -> Rust PERF_CONNS=2 attempt=$attempt ==="
+          sudo -E env \
+            BIN_SRV="${{ github.workspace }}/dist/tlsvpn" \
+            BIN_CLI="${{ github.workspace }}/go-diag/bin/tlsvpn_linux_amd64" \
+            FLAVOR_SRV=rs FLAVOR_CLI=go PERF_CONNS=2 IPERF_SECONDS=1 TLSVPN_RX_DIAG=1 \
+            timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh || true
+        done
+
+    # Mirror the Go-client -> Rust-server diagnostics for the reverse direction.
+    # The failing matrix group is Go server <- Rust client; keep the 4-path gate
+    # strict and collect 1/2/4-path controls plus repeated 4-path samples.
+    - name: Diagnose Rust client to Go server by connection count
+      if: always() && steps.netperf_go_rs.outcome != 'success'
+      continue-on-error: true
+      run: |
+        for conns in 1 2 4; do
+          echo "=== diagnostic Rust -> Go PERF_CONNS=$conns ==="
+          sudo -E env BIN_SRV="${{ github.workspace }}/go-impl/bin/tlsvpn_linux_amd64" BIN_CLI="${{ github.workspace }}/dist/tlsvpn" FLAVOR_SRV=go FLAVOR_CLI=rs PERF_CONNS="$conns" IPERF_SECONDS=1 timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh || true
+        done
+        for attempt in 2 3 4; do
+          echo "=== repeated diagnostic Rust -> Go PERF_CONNS=4 attempt=$attempt ==="
+          sudo -E env BIN_SRV="${{ github.workspace }}/go-impl/bin/tlsvpn_linux_amd64" BIN_CLI="${{ github.workspace }}/dist/tlsvpn" FLAVOR_SRV=go FLAVOR_CLI=rs PERF_CONNS=4 IPERF_SECONDS=1 timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh || true
+        done
     - name: Single-path RX real-TAP before/after batch sweep
       run: |
         sudo -E env RS_BIN="${{ github.workspace }}/dist/tlsvpn" \

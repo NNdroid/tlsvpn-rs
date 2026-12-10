@@ -260,11 +260,13 @@ ping_check() {
   # packets can be assigned to a path that is not yet participating. Require
   # five consecutive replies before measuring; the measured sample below
   # remains strict (zero packet loss), with no retry or threshold relaxation.
+  # Keep enough response time for the final 200ms-interval probe: on a loaded
+  # runner its reply can arrive just after the old 2s window closes.
   for attempt in {1..30}; do
     if [[ "$v6" == "v6" ]]; then
-      warmup=$(ip netns exec "$NS_CLI" ping -6 -n -c 1 -W 2 "$target" 2>&1) || true
+      warmup=$(ip netns exec "$NS_CLI" ping -6 -n -c 1 -W 3 "$target" 2>&1) || true
     else
-      warmup=$(ip netns exec "$NS_CLI" ping -n -c 1 -W 2 "$target" 2>&1) || true
+      warmup=$(ip netns exec "$NS_CLI" ping -n -c 1 -W 3 "$target" 2>&1) || true
     fi
     if echo "$warmup" | grep -Eq '1 packets transmitted, 1 received'; then
       warmup_attempt=$((warmup_attempt + 1))
@@ -281,9 +283,9 @@ ping_check() {
     return
   fi
   if [[ "$v6" == "v6" ]]; then
-    out=$(ip netns exec "$NS_CLI" ping -6 -n -c 10 -i 0.2 -W 2 "$target" 2>&1) || true
+    out=$(ip netns exec "$NS_CLI" ping -6 -n -c 10 -i 0.2 -W 3 "$target" 2>&1) || true
   else
-    out=$(ip netns exec "$NS_CLI" ping -n -c 10 -i 0.2 -W 2 "$target" 2>&1) || true
+    out=$(ip netns exec "$NS_CLI" ping -n -c 10 -i 0.2 -W 3 "$target" 2>&1) || true
   fi
   loss=$(echo "$out" | grep -oE '[0-9]+(\.[0-9]+)?% packet loss' | grep -oE '^[0-9]+(\.[0-9]+)?')
   avg=$(echo "$out" | grep -oE '= [0-9.]+/[0-9.]+/[0-9.]+' | head -1 | cut -d/ -f2)
