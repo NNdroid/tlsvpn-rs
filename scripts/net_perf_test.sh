@@ -493,12 +493,18 @@ while True:
             conn_id = row.get("conn_id")
             if not isinstance(scheduler, dict) or not isinstance(conn_id, str) or not conn_id:
                 continue
+            assigned_bytes = scheduler.get("assigned_bytes")
+            active = scheduler.get("active")
+            if not isinstance(assigned_bytes, int) or isinstance(assigned_bytes, bool):
+                continue
+            if not isinstance(active, bool):
+                continue
             if conn_id in paths:
                 paths = {}
                 break
             paths[conn_id] = {
-                "assigned": int(scheduler.get("assigned_bytes", 0) or 0),
-                "active": bool(scheduler.get("active", False)),
+                "assigned": assigned_bytes,
+                "active": active,
             }
         # A complete, uniquely keyed snapshot is required; array order is not identity.
         if len(paths) == want:
