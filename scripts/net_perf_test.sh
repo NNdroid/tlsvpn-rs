@@ -255,29 +255,29 @@ route_path_check() {
 ping_check() {
   local label="$1" target="$2" v6="$3"
   local warmup="" warmup_attempt=0 out loss avg
-  # A single reply proves only that one path can carry traffic. With multiple
-  # TLS connections, the adaptive scheduler may still be converging and early
-  # packets can be assigned to a path that is not yet participating. Require
-  # five consecutive replies before measuring; the measured sample below
-  # remains strict (zero packet loss), with no retry or threshold relaxation.
-  # Keep enough response time for the final 200ms-interval probe: on a loaded
-  # runner its reply can arrive just after the old 2s window closes.
-  for attempt in {1..30}; do
-    if [[ "$v6" == "v6" ]]; then
-      warmup=$(ip netns exec "$NS_CLI" ping -6 -n -c 1 -W 3 "$target" 2>&1) || true
-    else
-      warmup=$(ip netns exec "$NS_CLI" ping -n -c 1 -W 3 "$target" 2>&1) || true
-    fi
-    if echo "$warmup" | grep -Eq '1 packets transmitted, 1 received'; then
-      warmup_attempt=$((warmup_attempt + 1))
-      [[ "$warmup_attempt" -ge 5 ]] && break
-    else
-      warmup_attempt=0
-    fi
-    sleep 0.2
-  done
+  # Send the same maximum of 30 probes at 200ms intervals, but do not wait
+  # three seconds serially after every lost packet. The 15s overall deadline
+  # leaves time for TAP/underlay captures and runtime diagnostics on failure.
+  # A valid warm-up still requires five replies for consecutive ICMP sequence
+  # numbers; the measured 10-packet sample below remains strict (zero loss).
+  if [[ "$v6" == "v6" ]]; then
+    warmup=$(ip netns exec "$NS_CLI" ping -6 -n -i 0.2 -c 30 -W 3 -w 15 "$target" 2>&1) || true
+  else
+    warmup=$(ip netns exec "$NS_CLI" ping -n -i 0.2 -c 30 -W 3 -w 15 "$target" 2>&1) || true
+  fi
+  warmup_attempt=$(printf '%s\n' "$warmup" | python3 -c '
+import re, sys
+seqs = [int(value) for value in re.findall(r"icmp_seq=(\\d+)", sys.stdin.read())]
+best = streak = 0
+previous = None
+for sequence in seqs:
+    streak = streak + 1 if previous is not None and sequence == previous + 1 else 1
+    best = max(best, streak)
+    previous = sequence
+print(best)
+')
   if [[ "$warmup_attempt" -lt 5 ]]; then
-    log "ping $label neighbor/scheduler warm-up did not receive five consecutive replies after 30 attempts:"
+    log "ping $label neighbor/scheduler warm-up did not receive five consecutive replies among 30 probes:"
     echo "$warmup" | sed 's/^/[netperf]     /'
     fail "ping $label ($target): gateway path did not stabilize during warm-up"
     return
@@ -287,12 +287,12 @@ ping_check() {
   else
     out=$(ip netns exec "$NS_CLI" ping -n -c 10 -i 0.2 -W 3 "$target" 2>&1) || true
   fi
-  loss=$(echo "$out" | grep -oE '[0-9]+(\.[0-9]+)?% packet loss' | grep -oE '^[0-9]+(\.[0-9]+)?')
+  loss=$(echo "$out" | grep -oE '[0-9]+(\\.[0-9]+)?% packet loss' | grep -oE '^[0-9]+(\\.[0-9]+)?')
   avg=$(echo "$out" | grep -oE '= [0-9.]+/[0-9.]+/[0-9.]+' | head -1 | cut -d/ -f2)
   if [[ "${loss:-100}" == "0" || "${loss:-100}" == "0.0" ]]; then
     ok "ping $label ($target): 0% loss, avg ${avg:-?} ms (five consecutive warm-up replies)"
   else
-    log "ping $label measured output (neighbor resolved on attempt $warmup_attempt):"
+    log "ping $label measured output (neighbor resolved after ${warmup_attempt} consecutive replies):"
     echo "$out" | sed 's/^/[netperf]     /'
     fail "ping $label ($target): loss ${loss:-?}%"
   fi
