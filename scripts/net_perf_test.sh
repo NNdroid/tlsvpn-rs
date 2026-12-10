@@ -435,7 +435,9 @@ iperf_one_way() {
   local json mbps
   local metrics_file="$SRV_DIR/metrics-$direction.json"
   local metrics_args=("$srv_tunnel_pid" "$cli_tunnel_pid" "$NS_SRV" "$NS_CLI" "$TAP_SRV" "$TAP_CLI")
-  local profiler=""
+  local profiler_srv=""
+  local profiler_cli=""
+  local perf_tool=""
   local pinger=""
   if [[ "${PERF_LATENCY:-0}" == 1 ]]; then
     ip netns exec "$NS_CLI" ping -n -i 0.05 -c "$((IPERF_SECONDS * 20))" -w "$((IPERF_SECONDS + 2))" "$GW_V4" \
@@ -445,18 +447,25 @@ iperf_one_way() {
   fi
   if [[ -n "${PERF_PROFILE_DIR:-}" && "${PERF_PROFILE_CPU:-1}" == 1 ]]; then
     mkdir -p "$PERF_PROFILE_DIR"
-    local perf_tool="${PERF_TOOL:-perf}"
+    perf_tool="${PERF_TOOL:-perf}"
     if ! "$perf_tool" stat -e cpu-clock -- true >/dev/null 2>&1; then
       for tool in /usr/lib/linux-tools/*/perf; do
         if [[ -x "$tool" ]] && "$tool" stat -e cpu-clock -- true >/dev/null 2>&1; then perf_tool="$tool"; break; fi
       done
     fi
     if "$perf_tool" stat -e cpu-clock -- true >/dev/null 2>&1; then
-      "$perf_tool" record -e cpu-clock -F 99 -g --call-graph fp -p "$srv_tunnel_pid,$cli_tunnel_pid" \
-        -o "$PERF_PROFILE_DIR/$direction.data" -- sleep "$IPERF_SECONDS" \
-        >"$PERF_PROFILE_DIR/$direction-perf.log" 2>&1 &
-      profiler=$!
-      PIDS+=("$profiler")
+      # Keep endpoint samples separate. A combined PID list makes client and
+      # server stacks indistinguishable in the same report and flame graph.
+      "$perf_tool" record -e cpu-clock -F 99 -g --call-graph fp -p "$srv_tunnel_pid" \
+        -o "$PERF_PROFILE_DIR/$direction-server.data" -- sleep "$IPERF_SECONDS" \
+        >"$PERF_PROFILE_DIR/$direction-server-perf.log" 2>&1 &
+      profiler_srv=$!
+      PIDS+=("$profiler_srv")
+      "$perf_tool" record -e cpu-clock -F 99 -g --call-graph fp -p "$cli_tunnel_pid" \
+        -o "$PERF_PROFILE_DIR/$direction-client.data" -- sleep "$IPERF_SECONDS" \
+        >"$PERF_PROFILE_DIR/$direction-client-perf.log" 2>&1 &
+      profiler_cli=$!
+      PIDS+=("$profiler_cli")
     else
       echo 'PERF_PROFILE SKIP: perf tool or CPU-clock permission unavailable' | tee "$PERF_PROFILE_DIR/SKIP.txt"
     fi
@@ -470,17 +479,30 @@ iperf_one_way() {
   python3 "$PERF_METRICS_SCRIPT" finish "$metrics_file" "$direction" "${metrics_args[@]}" || {
     fail "could not sample VPN CPU/TAP counters after $direction"; return 1;
   }
-  if [[ -n "$profiler" ]]; then
-    wait "$profiler" || { fail 'perf record failed'; return 1; }
-    # perf creates root-owned mode-0600 data; the CI artifact uploader is not root.
-    chmod a+r "$PERF_PROFILE_DIR/$direction.data"
-    "$perf_tool" report --stdio -i "$PERF_PROFILE_DIR/$direction.data" \
-      > "$PERF_PROFILE_DIR/$direction-report.txt"
-    "$perf_tool" script -i "$PERF_PROFILE_DIR/$direction.data" \
-      > "$PERF_PROFILE_DIR/$direction-stacks.txt"
-    python3 "$(dirname "$PERF_METRICS_SCRIPT")/perf_flame.py" \
-      "$PERF_PROFILE_DIR/$direction-stacks.txt" "$PERF_PROFILE_DIR/$direction-flame.svg"
-    echo "PERF_PROFILE captured direction=$direction"
+  if [[ -n "$profiler_srv" || -n "$profiler_cli" ]]; then
+    local profile_role profile_pid profile_data
+    for profile_role in server client; do
+      if [[ "$profile_role" == server ]]; then
+        profile_pid="$profiler_srv"
+      else
+        profile_pid="$profiler_cli"
+      fi
+      [[ -n "$profile_pid" ]] || continue
+      wait "$profile_pid" || { fail "perf record failed ($direction/$profile_role)"; return 1; }
+      # perf creates root-owned mode-0600 data; the CI artifact uploader is not root.
+      profile_data="$PERF_PROFILE_DIR/$direction-$profile_role.data"
+      chmod a+r "$profile_data"
+      "$perf_tool" report --stdio --sort comm,dso,symbol -i "$profile_data" \
+        > "$PERF_PROFILE_DIR/$direction-$profile_role-report.txt"
+      "$perf_tool" script -i "$profile_data" \
+        > "$PERF_PROFILE_DIR/$direction-$profile_role-stacks.txt"
+      "$perf_tool" buildid-list -i "$profile_data" \
+        > "$PERF_PROFILE_DIR/$direction-$profile_role-buildids.txt" 2>&1 || true
+      python3 "$(dirname "$PERF_METRICS_SCRIPT")/perf_flame.py" \
+        "$PERF_PROFILE_DIR/$direction-$profile_role-stacks.txt" \
+        "$PERF_PROFILE_DIR/$direction-$profile_role-flame.svg"
+      echo "PERF_PROFILE captured direction=$direction endpoint=$profile_role"
+    done
   fi
   if [[ -n "$pinger" ]]; then
     wait "$pinger" || true
