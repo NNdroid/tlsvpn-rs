@@ -24,7 +24,7 @@ fn real_tap_exercises_adaptive_multipath_and_enforces_utilization() {
         "scheduler load-sample",
         "time.sleep(0.05)",
         "ping -n -i 0.2 -c 30 -W 3 -w 15",
-        "icmp_seq=(\\\\d+)",
+        "icmp_seq=(\\d+)",
         "sequence == previous + 1",
         "warmup_attempt -lt 5",
         "\\\"paths\\\": paths",
