@@ -365,64 +365,50 @@ PY
 }
 
 scheduler_diag() {
-  local direction="$1" ns role
+  local direction="$1" samples_file="$2"
   [[ "$PERF_CONNS" -gt 1 ]] || return 0
-  if [[ "$direction" == "upload" ]]; then
-    ns="$NS_CLI"; role="client"
-  else
-    ns="$NS_SRV"; role="server"
-  fi
+  local role
+  if [[ "$direction" == "upload" ]]; then role="client"; else role="server"; fi
 
-  ip netns exec "$ns" python3 - "$WEB_ADDR" "$WEB_AUTH" "$PERF_CONNS" "$role" "$direction" <<'PY'
-import base64, json, sys, time, urllib.request
-addr, auth, want_s, role, direction = sys.argv[1:]
-want = int(want_s)
-req = urllib.request.Request(
-    "http://" + addr + "/api/stats",
-    headers={"Authorization": "Basic " + base64.b64encode(auth.encode()).decode()},
-)
-last = None
-for _ in range(30):
-    try:
-        with urllib.request.urlopen(req, timeout=0.5) as r:
-            data = json.load(r)
-        break
-    except Exception as exc:
-        last = exc
-        time.sleep(0.05)
-else:
-    raise SystemExit(f"scheduler stats unavailable from {role}: {last}")
-rows = data.get("conns", []) if role == "client" else data.get("server_conns", [])
-rows = [r for r in rows if isinstance(r.get("scheduler"), dict)][:want]
-if len(rows) < want:
-    raise SystemExit(f"scheduler telemetry has {len(rows)}/{want} paths for {role}")
-assigned = [int((r.get("scheduler") or {}).get("assigned_bytes", 0) or 0) for r in rows]
-active = [bool((r.get("scheduler") or {}).get("active", False)) for r in rows]
-total = sum(assigned)
-if total <= 0:
-    raise SystemExit(f"scheduler assigned no bytes: {assigned}")
-# "Real payload" floor: handshake/control traffic leaves deactivated paths at
-# hundreds of bytes. 1 MiB is an order of magnitude above control-plane volume
-# and far below any striped payload share at throughput-test rates.
+  ip netns exec "$([[ "$role" == client ]] && echo "$NS_CLI" || echo "$NS_SRV")" \
+    python3 - "$PERF_CONNS" "$role" "$samples_file" <<'PY'
+import json, sys
+want, role, path = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+samples = []
+with open(path, encoding="utf-8") as f:
+    for line in f:
+        try:
+            item = json.loads(line)
+            if len(item.get("assigned", [])) == want and len(item.get("active", [])) == want:
+                samples.append(item)
+        except (ValueError, TypeError):
+            pass
+if len(samples) < 2:
+    raise SystemExit(f"scheduler sampler captured only {len(samples)} valid snapshots for {role}")
+base = samples[0]["assigned"]
+last = samples[-1]["assigned"]
+assigned = [max(0, int(last[i]) - int(base[i])) for i in range(want)]
 real_payload = 1 << 20
+active_during = [False] * want
+for sample in samples[1:]:
+    progressed = sum(max(0, int(sample["assigned"][i]) - int(base[i])) for i in range(want))
+    if progressed >= real_payload:
+        active_during = [active_during[i] or bool(sample["active"][i]) for i in range(want)]
 participating = [i for i in range(want) if assigned[i] >= real_payload]
-starved = [i for i in range(want) if active[i] and assigned[i] < real_payload]
-print(f"[netperf] scheduler {direction}/{role}: assigned={assigned} active={active} participating={participating}")
-# The adaptive target may intentionally be lower than PERF_CONNS when
-# demand/candidate health does not justify activating every physical socket.
-# Require real payload, then validate every currently active path below.
+starved = [i for i in range(want) if active_during[i] and assigned[i] < real_payload]
+total = sum(assigned)
+print(f"[netperf] scheduler load-sample {role}: samples={len(samples)} assigned_delta={assigned} active_during={active_during} participating={participating}")
+if total <= 0:
+    raise SystemExit(f"scheduler assigned no bytes during transfer: {assigned}")
 if not participating:
     raise SystemExit(f"adaptive scheduler has no participating path (>= {real_payload} bytes): {assigned}")
 if starved:
     raise SystemExit(f"adaptive scheduler active-but-starved paths {starved}: {assigned}")
 if len(participating) > 1:
-    # auto uses capacity-weighted WFQ, not equal-share striping. Its regression
-    # test explicitly permits up to 20:1 capacity ratios (95.24% max share).
-    # Keep a 96% ceiling to catch near-total starvation without rejecting
-    # legitimate asymmetric path capacities.
+    # Capacity-weighted WFQ permits substantial asymmetry; 96% catches near-total starvation.
     worst = max(assigned[i] for i in participating) / sum(assigned[i] for i in participating)
     if worst > 0.96:
-        raise SystemExit(f"adaptive scheduler path monopoly {worst * 100:.1f}% among participating paths: {assigned}")
+        raise SystemExit(f"adaptive scheduler path monopoly {worst * 100:.1f}% during transfer: {assigned}")
 PY
 }
 
@@ -473,9 +459,51 @@ iperf_one_way() {
   python3 "$PERF_METRICS_SCRIPT" start "$metrics_file" "$direction" "${metrics_args[@]}" || {
     fail "could not sample VPN CPU/TAP counters before $direction"; return 1;
   }
+  local scheduler_samples="$SRV_DIR/scheduler-$direction.jsonl"
+  local scheduler_sampler=""
+  if [[ "$PERF_CONNS" -gt 1 ]]; then
+    local scheduler_ns scheduler_role
+    if [[ "$direction" == "upload" ]]; then scheduler_ns="$NS_CLI"; scheduler_role="client"
+    else scheduler_ns="$NS_SRV"; scheduler_role="server"; fi
+    ip netns exec "$scheduler_ns" python3 - "$WEB_ADDR" "$WEB_AUTH" "$PERF_CONNS" "$scheduler_role" <<'PY' >"$scheduler_samples" &
+import base64, json, sys, time, urllib.request
+addr, auth, want_s, role = sys.argv[1:]
+want = int(want_s)
+req = urllib.request.Request(
+    "http://" + addr + "/api/stats",
+    headers={"Authorization": "Basic " + base64.b64encode(auth.encode()).decode()},
+)
+while True:
+    try:
+        with urllib.request.urlopen(req, timeout=0.25) as response:
+            data = json.load(response)
+        rows = data.get("conns", []) if role == "client" else data.get("server_conns", [])
+        rows = [r for r in rows if isinstance(r.get("scheduler"), dict)][:want]
+        if len(rows) == want:
+            print(json.dumps({
+                "assigned": [int((r.get("scheduler") or {}).get("assigned_bytes", 0) or 0) for r in rows],
+                "active": [bool((r.get("scheduler") or {}).get("active", False)) for r in rows],
+            }), flush=True)
+    except Exception:
+        pass
+    time.sleep(0.05)
+PY
+    scheduler_sampler=$!
+    PIDS+=("$scheduler_sampler")
+  fi
   json=$(ip netns exec "$NS_CLI" iperf3 -c "$GW_V4" -p "$((PORT + 1))" -t "$IPERF_SECONDS" -J $extra 2>/dev/null) || {
+    if [[ -n "$scheduler_sampler" ]]; then
+      kill "$scheduler_sampler" 2>/dev/null || true
+      wait "$scheduler_sampler" 2>/dev/null || true
+      PIDS=("${PIDS[@]:0:${#PIDS[@]}-1}")
+    fi
     fail "iperf3 $label: transfer failed"; return 1;
   }
+  if [[ -n "$scheduler_sampler" ]]; then
+    kill "$scheduler_sampler" 2>/dev/null || true
+    wait "$scheduler_sampler" 2>/dev/null || true
+    PIDS=("${PIDS[@]:0:${#PIDS[@]}-1}")
+  fi
   python3 "$PERF_METRICS_SCRIPT" finish "$metrics_file" "$direction" "${metrics_args[@]}" || {
     fail "could not sample VPN CPU/TAP counters after $direction"; return 1;
   }
@@ -537,7 +565,7 @@ iperf_one_way() {
       grep -E '"(error|bytes|bits_per_second|retransmits)"' | tail -24 |
       sed 's/^/[netperf]     /' || true
   fi
-  if ! scheduler_diag "$direction"; then
+  if ! scheduler_diag "$direction" "$scheduler_samples"; then
     fail "adaptive scheduler utilization gate failed ($direction, conns=$PERF_CONNS)"
     return 1
   fi
