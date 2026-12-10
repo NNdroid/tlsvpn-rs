@@ -478,12 +478,22 @@ while True:
         with urllib.request.urlopen(req, timeout=0.25) as response:
             data = json.load(response)
         rows = data.get("conns", []) if role == "client" else data.get("server_conns", [])
-        rows = [r for r in rows if isinstance(r.get("scheduler"), dict)][:want]
-        if len(rows) == want:
-            print(json.dumps({
-                "assigned": [int((r.get("scheduler") or {}).get("assigned_bytes", 0) or 0) for r in rows],
-                "active": [bool((r.get("scheduler") or {}).get("active", False)) for r in rows],
-            }), flush=True)
+        paths = {}
+        for row in rows:
+            scheduler = row.get("scheduler")
+            conn_id = row.get("conn_id")
+            if not isinstance(scheduler, dict) or not isinstance(conn_id, str) or not conn_id:
+                continue
+            if conn_id in paths:
+                paths = {}
+                break
+            paths[conn_id] = {
+                "assigned": int(scheduler.get("assigned_bytes", 0) or 0),
+                "active": bool(scheduler.get("active", False)),
+            }
+        # A complete, uniquely keyed snapshot is required; array order is not identity.
+        if len(paths) == want:
+            print(json.dumps({"paths": paths}, separators=(",", ":")), flush=True)
     except Exception:
         pass
     time.sleep(0.05)
