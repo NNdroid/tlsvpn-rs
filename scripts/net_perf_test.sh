@@ -267,7 +267,7 @@ ping_check() {
   fi
   warmup_attempt=$(printf '%s\n' "$warmup" | python3 -c '
 import re, sys
-seqs = [int(value) for value in re.findall(r"icmp_seq=(\\d+)", sys.stdin.read())]
+seqs = [int(value) for value in re.findall(r"icmp_seq=(\d+)", sys.stdin.read())]
 best = streak = 0
 previous = None
 for sequence in seqs:
@@ -287,7 +287,7 @@ print(best)
   else
     out=$(ip netns exec "$NS_CLI" ping -n -c 10 -i 0.2 -W 3 "$target" 2>&1) || true
   fi
-  loss=$(echo "$out" | grep -oE '[0-9]+(\\.[0-9]+)?% packet loss' | grep -oE '^[0-9]+(\\.[0-9]+)?')
+  loss=$(echo "$out" | grep -oE '[0-9]+(\.[0-9]+)?% packet loss' | grep -oE '^[0-9]+(\.[0-9]+)?')
   avg=$(echo "$out" | grep -oE '= [0-9.]+/[0-9.]+/[0-9.]+' | head -1 | cut -d/ -f2)
   if [[ "${loss:-100}" == "0" || "${loss:-100}" == "0.0" ]]; then
     ok "ping $label ($target): 0% loss, avg ${avg:-?} ms (five consecutive warm-up replies)"
