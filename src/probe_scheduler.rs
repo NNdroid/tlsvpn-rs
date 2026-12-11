@@ -18,7 +18,6 @@
 use crate::clock_offset as co;
 use crate::directional_metrics::{DirectionalSequenceTracker, DirectionalVariationTracker};
 use crate::protocol::{CONTROL_KIND_CLOCK_PROBE, CONTROL_KIND_MEASUREMENT_PROBE};
-use crate::rtt_probe as rp;
 use crate::routing_policy::one_way_rank_encode;
 use crossbeam_channel::{after, bounded, select, Sender};
 use std::collections::HashMap;
