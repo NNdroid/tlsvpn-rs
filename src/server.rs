@@ -1996,7 +1996,7 @@ fn process_plain_frames(
                     // （防御性，绝不因探针断连）。
                     if seq == 0 && crate::clock_offset::is_probe_payload(&data) {
                         if let Some(c_sess) = &sess.client_session {
-                            if crate::rtt_probe::is_rtt_probe_frame(&data) {
+                            if crate::measurement_probe::is_measurement_probe_frame(&data) {
                                 if let Some(r) = c_sess.rtt_probe.lock().as_ref() {
                                     r.on_frame(&data, sess.conn_index);
                                 }
