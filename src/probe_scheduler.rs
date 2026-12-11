@@ -556,7 +556,7 @@ impl RttProbeScheduler {
     /// 收到对端探针请求：按 reply_on 把回包注入目标连接。
     fn respond(&self, state: &mut RttState, fr: RttFrame) {
         state.inbound_seq.observe(fr.epoch, fr.nonce, fr.recv_at);
-        state.inbound_seq.sweep(now);
+        state.inbound_seq.sweep(fr.recv_at);
         self.publish_sequence_snapshot(state.inbound_seq.snapshot(), true);
         let variation = state.inbound_variation.entry(fr.src_conn).or_default();
         let _ = variation.observe(fr.epoch, fr.nonce, fr.send_ts, fr.recv_at_ns);
@@ -594,7 +594,7 @@ impl RttProbeScheduler {
             return; // 无完整配对时间戳，丢弃
         }
         state.return_seq.observe(fr.epoch, fr.nonce, fr.recv_at);
-        state.return_seq.sweep(now);
+        state.return_seq.sweep(fr.recv_at);
         self.publish_sequence_snapshot(state.return_seq.snapshot(), false);
         let forward = state.forward_variation.entry(p.src_conn).or_default();
         let _ = forward.observe(fr.epoch, fr.nonce, fr.send_ts, fr.peer_recv_ns);
