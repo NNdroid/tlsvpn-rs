@@ -2205,6 +2205,8 @@ mod fec_assignment_telemetry_tests {
         s.peer_probe_lost.store(1, Ordering::Relaxed);
 
         let snapshot = s.snapshot();
+        assert!(!snapshot.absolute_one_way_delay_available);
+        assert_eq!(snapshot.clock_calibration_state, "unavailable");
         assert_eq!(snapshot.tx_delay_variation_ns, -12_000_000);
         assert_eq!(snapshot.tx_delay_variation_ewma_ns, -6_000_000);
         assert_eq!(snapshot.tx_delay_variation_samples, 8);
