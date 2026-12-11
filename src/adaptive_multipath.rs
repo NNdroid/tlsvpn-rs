@@ -2189,4 +2189,31 @@ mod fec_assignment_telemetry_tests {
         s.mark_stalled();
         assert!(s.snapshot().stalled);
     }
+
+    #[test]
+    fn directional_measurement_metrics_are_exposed_in_snapshot() {
+        let s = SchedulerBackendState::default();
+        s.tx_delay_variation_ns.store(-12_000_000, Ordering::Relaxed);
+        s.tx_delay_variation_ewma_ns.store(-6_000_000, Ordering::Relaxed);
+        s.tx_delay_variation_samples.store(8, Ordering::Relaxed);
+        s.rx_probe_delay_variation_ns.store(3_000_000, Ordering::Relaxed);
+        s.rx_probe_delay_variation_samples.store(7, Ordering::Relaxed);
+        s.rx_reply_delay_variation_ns.store(-2_000_000, Ordering::Relaxed);
+        s.rx_reply_delay_variation_samples.store(6, Ordering::Relaxed);
+        s.peer_probe_loss_ppm.store(25_000, Ordering::Relaxed);
+        s.peer_probe_received.store(39, Ordering::Relaxed);
+        s.peer_probe_lost.store(1, Ordering::Relaxed);
+
+        let snapshot = s.snapshot();
+        assert_eq!(snapshot.tx_delay_variation_ns, -12_000_000);
+        assert_eq!(snapshot.tx_delay_variation_ewma_ns, -6_000_000);
+        assert_eq!(snapshot.tx_delay_variation_samples, 8);
+        assert_eq!(snapshot.rx_probe_delay_variation_ns, 3_000_000);
+        assert_eq!(snapshot.rx_probe_delay_variation_samples, 7);
+        assert_eq!(snapshot.rx_reply_delay_variation_ns, -2_000_000);
+        assert_eq!(snapshot.rx_reply_delay_variation_samples, 6);
+        assert_eq!(snapshot.peer_probe_loss_ppm, 25_000);
+        assert_eq!(snapshot.peer_probe_received, 39);
+        assert_eq!(snapshot.peer_probe_lost, 1);
+    }
 }
