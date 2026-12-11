@@ -182,6 +182,7 @@ struct RttFrame {
     send_ts: u64,
     peer_recv_ns: u64,
     peer_send_ns: u64,
+    recv_at: Instant,
     recv_at_ns: u64,
     src_conn: usize,
 }
@@ -296,7 +297,8 @@ impl RttProbeScheduler {
 
     /// 读循环回调（在物理连接读 goroutine 内调用，必须非阻塞）。
     pub fn on_frame(&self, payload: &[u8], src_conn: usize) {
-        let recv_at_ns = crate::rtt_probe::monotonic_ns();
+        let recv_at = Instant::now();
+        let recv_at_ns = crate::rtt_probe::monotonic_ns_at(recv_at);
         let Ok(fr) = crate::measurement_probe::parse_measurement_probe_frame(payload) else {
             return;
         };
@@ -308,6 +310,7 @@ impl RttProbeScheduler {
             send_ts: fr.send_ns,
             peer_recv_ns: fr.peer_recv_ns,
             peer_send_ns: fr.peer_send_ns,
+            recv_at,
             recv_at_ns,
             src_conn,
         });
@@ -552,8 +555,7 @@ impl RttProbeScheduler {
 
     /// 收到对端探针请求：按 reply_on 把回包注入目标连接。
     fn respond(&self, state: &mut RttState, fr: RttFrame) {
-        let now = Instant::now();
-        state.inbound_seq.observe(fr.epoch, fr.nonce, now);
+        state.inbound_seq.observe(fr.epoch, fr.nonce, fr.recv_at);
         state.inbound_seq.sweep(now);
         self.publish_sequence_snapshot(state.inbound_seq.snapshot(), true);
         let variation = state.inbound_variation.entry(fr.src_conn).or_default();
@@ -591,8 +593,7 @@ impl RttProbeScheduler {
         if fr.send_ts == 0 || fr.send_ts > recv_ns || fr.peer_recv_ns == 0 || fr.peer_send_ns == 0 {
             return; // 无完整配对时间戳，丢弃
         }
-        let now = Instant::now();
-        state.return_seq.observe(fr.epoch, fr.nonce, now);
+        state.return_seq.observe(fr.epoch, fr.nonce, fr.recv_at);
         state.return_seq.sweep(now);
         self.publish_sequence_snapshot(state.return_seq.snapshot(), false);
         let forward = state.forward_variation.entry(p.src_conn).or_default();
