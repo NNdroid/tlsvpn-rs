@@ -3192,12 +3192,6 @@ fn handle_handshake(
                 r.kick();
             }
         }
-        if req.clock_offset {
-            if let Some(c) = c_sess.clock_offset.lock().as_ref() {
-                c.enable();
-                c.kick();
-            }
-        }
     }
 
     // Brutal 速率协商（对齐 Go）。两个方向的预算不能混：server_tx_rate 是
