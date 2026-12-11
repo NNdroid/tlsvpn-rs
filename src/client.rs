@@ -1665,10 +1665,9 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
         } else {
             0
         },
-        // 声明支持跨路径 RTT 探针 + 双向时钟偏移探针；服务端同意后才启用调度器
-        // （对齐 Go client.go 握手请求，恒声明）。
+        // v7 使用配对单调时钟测量帧；不再请求旧四时间戳时钟偏移探针。
         rtt_probe: true,
-        clock_offset: true,
+        clock_offset: false,
         brutal_groups: true,
         brutal_total_tx: cl.brutal_up,
         brutal_total_rx: cl.brutal_down,
