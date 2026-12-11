@@ -108,8 +108,6 @@ pub fn control_kind(payload: &[u8]) -> Result<u8, String> {
     match kind {
         CONTROL_KIND_FEC_PARITY
         | CONTROL_KIND_FEC_MODE
-        | CONTROL_KIND_CLOCK_PROBE
-        | CONTROL_KIND_CLOCK_REPLY
         | CONTROL_KIND_ACTIVE_PATHS
         | CONTROL_KIND_MEASUREMENT_PROBE
         | CONTROL_KIND_MEASUREMENT_REPLY => Ok(kind),
