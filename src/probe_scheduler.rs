@@ -511,7 +511,7 @@ impl RttProbeScheduler {
         let now = Instant::now();
         state.inbound_seq.observe(fr.epoch, fr.nonce, now);
         state.inbound_seq.sweep(now);
-        state.inbound_variation.entry(fr.src_conn).or_default()
+        let _ = state.inbound_variation.entry(fr.src_conn).or_default()
             .observe(fr.epoch, fr.nonce, fr.send_ts, fr.recv_at_ns);
         let Some(b) = (self.resolve)(fr.reply_on as usize) else {
             return;
@@ -543,9 +543,9 @@ impl RttProbeScheduler {
         let now = Instant::now();
         state.return_seq.observe(fr.epoch, fr.nonce, now);
         state.return_seq.sweep(now);
-        state.forward_variation.entry(p.src_conn).or_default()
+        let _ = state.forward_variation.entry(p.src_conn).or_default()
             .observe(fr.epoch, fr.nonce, fr.send_ts, fr.peer_recv_ns);
-        state.reverse_variation.entry(p.reply_on).or_default()
+        let _ = state.reverse_variation.entry(p.reply_on).or_default()
             .observe(fr.epoch, fr.nonce, fr.peer_send_ns, recv_ns);
         let mut rtt = recv_ns - fr.send_ts;
         if rtt == 0 {
@@ -1333,6 +1333,11 @@ mod tests {
     fn update_recent_ewma_and_mad_semantics() {
         let mut state = RttState {
             epoch: 1,
+            inbound_seq: DirectionalSequenceTracker::default(),
+            return_seq: DirectionalSequenceTracker::default(),
+            inbound_variation: HashMap::new(),
+            forward_variation: HashMap::new(),
+            reverse_variation: HashMap::new(),
             pending: HashMap::new(),
             decay: HashMap::new(),
             last_decay: HashMap::new(),
