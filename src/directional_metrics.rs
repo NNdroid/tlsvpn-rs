@@ -64,6 +64,8 @@ pub struct DirectionalSequenceTracker {
     highest: u32,
     seen: HashSet<u32>,
     missing: HashMap<u32, Instant>,
+    overflow_missing: u64,
+    overflow_at: Option<Instant>,
     stats: DirectionalSequenceSnapshot,
 }
 
@@ -74,6 +76,8 @@ impl Default for DirectionalSequenceTracker {
             highest: 0,
             seen: HashSet::with_capacity(DIRECTIONAL_SEQUENCE_HISTORY as usize),
             missing: HashMap::with_capacity(64),
+            overflow_missing: 0,
+            overflow_at: None,
             stats: DirectionalSequenceSnapshot::default(),
         }
     }
@@ -89,6 +93,8 @@ impl DirectionalSequenceTracker {
             self.highest = 0;
             self.seen.clear();
             self.missing.clear();
+            self.overflow_missing = 0;
+            self.overflow_at = None;
             self.stats = DirectionalSequenceSnapshot::default();
         }
         if self.seen.contains(&sequence) {
@@ -113,7 +119,8 @@ impl DirectionalSequenceTracker {
         }
         let gap = sequence - self.highest - 1;
         if gap > DIRECTIONAL_SEQUENCE_HISTORY {
-            self.stats.lost += u64::from(gap - DIRECTIONAL_SEQUENCE_HISTORY);
+            if self.overflow_missing == 0 { self.overflow_at = Some(now); }
+            self.overflow_missing += u64::from(gap - DIRECTIONAL_SEQUENCE_HISTORY);
             let start = sequence - DIRECTIONAL_SEQUENCE_HISTORY;
             for missing in start..sequence { self.missing.insert(missing, now); }
         } else {
@@ -126,6 +133,13 @@ impl DirectionalSequenceTracker {
     }
 
     pub fn sweep(&mut self, now: Instant) {
+        if self.overflow_missing > 0
+            && self.overflow_at.map(|at| now.duration_since(at) >= DIRECTIONAL_REORDER_DEADLINE).unwrap_or(false)
+        {
+            self.stats.lost += self.overflow_missing;
+            self.overflow_missing = 0;
+            self.overflow_at = None;
+        }
         let expired: Vec<u32> = self.missing.iter()
             .filter(|(_, at)| now.duration_since(**at) >= DIRECTIONAL_REORDER_DEADLINE)
             .map(|(seq, _)| *seq).collect();
@@ -141,7 +155,7 @@ impl DirectionalSequenceTracker {
             let floor = self.highest - DIRECTIONAL_SEQUENCE_HISTORY;
             self.seen.retain(|seq| *seq >= floor);
         }
-        self.stats.pending = self.missing.len() as u64;
+        self.stats.pending = self.missing.len() as u64 + self.overflow_missing;
     }
 }
 
