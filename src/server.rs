@@ -2306,13 +2306,14 @@ fn flush_outbound(sess: &mut MioSession, close: &mut bool) {
                 sess.pad_record_limit,
             );
             let kind = payload.first().copied().unwrap_or(0);
-            let now_ns = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0);
             if kind == crate::protocol::CONTROL_KIND_RTT_PROBE {
+                let now_ns = crate::rtt_probe::monotonic_ns();
                 crate::rtt_probe::patch_rtt_probe_send_ts_at(&mut sess.send_buf, start, now_ns);
             } else if kind == crate::protocol::CONTROL_KIND_CLOCK_PROBE {
+                let now_ns = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
                 crate::clock_offset::patch_clock_offset_send_ts_at(&mut sess.send_buf, start, now_ns);
             }
         }
