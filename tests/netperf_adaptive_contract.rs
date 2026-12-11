@@ -43,7 +43,7 @@ fn real_tap_exercises_adaptive_multipath_and_enforces_utilization() {
         "if len(participating) > 1:",
         "worst > 0.96",
         "'arp or icmp or icmp6'",
-        r#"tcpdump -i \"$dev\""#,
+        r#"tcpdump -i "$dev""#,
         "{client,server}-{tap,underlay}.log",
     ] {
         assert!(
