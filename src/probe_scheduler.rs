@@ -294,9 +294,7 @@ impl RttProbeScheduler {
 
     /// 读循环回调（在物理连接读 goroutine 内调用，必须非阻塞）。
     pub fn on_frame(&self, payload: &[u8], src_conn: usize) {
-        if !crate::measurement_probe::is_measurement_probe_frame(payload) {
-            return;
-        }
+        let recv_at_ns = crate::rtt_probe::monotonic_ns();
         let Ok(fr) = crate::measurement_probe::parse_measurement_probe_frame(payload) else {
             return;
         };
@@ -308,7 +306,7 @@ impl RttProbeScheduler {
             send_ts: fr.send_ns,
             peer_recv_ns: fr.peer_recv_ns,
             peer_send_ns: fr.peer_send_ns,
-            recv_at_ns: crate::rtt_probe::monotonic_ns(),
+            recv_at_ns,
             src_conn,
         });
     }
