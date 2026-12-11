@@ -235,6 +235,19 @@ mod tests {
     }
 
     #[test]
+    fn large_sequence_gap_waits_for_reorder_deadline() {
+        let mut tracker = DirectionalSequenceTracker::default();
+        let now = Instant::now();
+        tracker.observe(9, 1, now);
+        tracker.observe(9, 5000, now);
+        assert_eq!((tracker.snapshot().lost, tracker.snapshot().pending), (0, 4998));
+        tracker.sweep(now + DIRECTIONAL_REORDER_DEADLINE - Duration::from_millis(1));
+        assert_eq!(tracker.snapshot().lost, 0);
+        tracker.sweep(now + DIRECTIONAL_REORDER_DEADLINE + Duration::from_millis(1));
+        assert_eq!((tracker.snapshot().lost, tracker.snapshot().pending), (4998, 0));
+    }
+
+    #[test]
     fn variation_tracker_ignores_reordered_samples_and_resets_epoch() {
         let mut tracker = DirectionalVariationTracker::default();
         assert_eq!(tracker.observe(1, 1, 100, 200), None);
