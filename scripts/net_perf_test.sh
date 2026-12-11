@@ -503,7 +503,7 @@ iperf_one_way() {
   local profiler_cli=""
   local perf_tool=""
   local pinger=""
-  local transport_capture_pids=()
+  local transport_capture_pids=() capture_pid
   if [[ "${PERF_LATENCY:-0}" == 1 ]]; then
     ip netns exec "$NS_CLI" ping -n -i 0.05 -c "$((IPERF_SECONDS * 20))" -w "$((IPERF_SECONDS + 2))" "$GW_V4" \
       > "$SRV_DIR/ping-load-$direction.log" 2>&1 &
@@ -597,6 +597,7 @@ PY
         >/dev/null 2>&1 &
       transport_capture_pids+=("$!")
     done
+    sleep 0.1
   fi
   json=$(ip netns exec "$NS_CLI" iperf3 -c "$GW_V4" -p "$((PORT + 1))" -t "$IPERF_SECONDS" -J $extra 2>/dev/null) || {
     if [[ -n "$scheduler_sampler" ]]; then
