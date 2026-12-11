@@ -380,33 +380,69 @@ with open(path, encoding="utf-8") as f:
         try:
             item = json.loads(line)
             paths = item.get("paths")
-            if isinstance(paths, dict) and len(paths) == want:
-                raw.append(paths)
+            sampled_at = item.get("sampled_at")
+            if isinstance(paths, dict) and len(paths) == want and isinstance(sampled_at, (int, float)):
+                raw.append(item)
         except (ValueError, TypeError):
             pass
 if len(raw) < 2:
     raise SystemExit(f"scheduler sampler captured only {len(raw)} valid snapshots for {role}")
 # conn_id, not response-array position, identifies a physical connection.
 # Ignore incomplete snapshots and compare only the same connection set.
-ids = set(raw[0])
-samples = [p for p in raw if set(p) == ids]
+ids = set(raw[0]["paths"])
+samples = [item for item in raw if set(item["paths"]) == ids]
 if len(samples) < 2:
     raise SystemExit(f"scheduler sampler did not retain a stable {want}-path identity set for {role}")
 ordered = sorted(ids)
-base = {key: int(samples[0][key]["assigned"]) for key in ordered}
-last = {key: int(samples[-1][key]["assigned"]) for key in ordered}
-assigned = {key: max(0, last[key] - base[key]) for key in ordered}
+first = samples[0]["paths"]
+last = samples[-1]["paths"]
+base = {key: int(first[key]["assigned"]) for key in ordered}
+final = {key: int(last[key]["assigned"]) for key in ordered}
+assigned = {key: max(0, final[key] - base[key]) for key in ordered}
 real_payload = 1 << 20
 active_during = {key: False for key in ordered}
-for sample in samples[1:]:
+for item in samples[1:]:
+    sample = item["paths"]
     progressed = sum(max(0, int(sample[key]["assigned"]) - base[key]) for key in ordered)
     if progressed >= real_payload:
         for key in ordered:
             active_during[key] = active_during[key] or bool(sample[key]["active"])
+# Preserve the strict any-active gate, but report how long each path was
+# continuously marked active and how many bytes it received during that run.
+# This distinguishes sustained starvation from a brief active-set transition.
+active_windows = {}
+for key in ordered:
+    runs = []
+    start = None
+    for index, item in enumerate(samples):
+        if item["paths"][key]["active"]:
+            if start is None:
+                start = index
+        elif start is not None:
+            end = index - 1
+            runs.append((
+                float(samples[end]["sampled_at"]) - float(samples[start]["sampled_at"]),
+                max(0, int(samples[end]["paths"][key]["assigned"]) -
+                    int(samples[start]["paths"][key]["assigned"])),
+            ))
+            start = None
+    if start is not None:
+        end = len(samples) - 1
+        runs.append((
+            float(samples[end]["sampled_at"]) - float(samples[start]["sampled_at"]),
+            max(0, int(samples[end]["paths"][key]["assigned"]) -
+                int(samples[start]["paths"][key]["assigned"])),
+        ))
+    longest = max(runs, default=(0.0, 0), key=lambda run: run[0])
+    active_windows[key] = {
+        "active_samples": sum(bool(item["paths"][key]["active"]) for item in samples),
+        "longest_active_s": round(longest[0], 3),
+        "assigned_in_longest_active": longest[1],
+    }
 participating = [key for key in ordered if assigned[key] >= real_payload]
 starved = [key for key in ordered if active_during[key] and assigned[key] < real_payload]
 total = sum(assigned.values())
-print(f"[netperf] scheduler load-sample {role}: samples={len(samples)} assigned_delta={assigned} active_during={active_during} participating={participating}")
+print(f"[netperf] scheduler load-sample {role}: samples={len(samples)} assigned_delta={assigned} active_during={active_during} active_windows={active_windows} participating={participating}")
 if total <= 0:
     raise SystemExit(f"scheduler assigned no bytes during transfer: {assigned}")
 if not participating:
@@ -508,7 +544,7 @@ while True:
             }
         # A complete, uniquely keyed snapshot is required; array order is not identity.
         if len(paths) == want:
-            print(json.dumps({"paths": paths}, separators=(",", ":")), flush=True)
+            print(json.dumps({"sampled_at": time.monotonic(), "paths": paths}, separators=(",", ":")), flush=True)
     except Exception:
         pass
     time.sleep(0.05)
