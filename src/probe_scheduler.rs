@@ -289,7 +289,7 @@ impl RttProbeScheduler {
             nonce,
             reply_on,
             send_ts,
-            recv_at_ns: unix_ns(),
+            recv_at_ns: crate::rtt_probe::monotonic_ns(),
         });
     }
 
