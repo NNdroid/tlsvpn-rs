@@ -678,6 +678,8 @@ pub struct SchedulerSnapshot {
     pub ret_congest_us: i64,
     #[serde(skip_serializing_if = "is_zero")]
     pub probe_at_ms: u64,
+    pub absolute_one_way_delay_available: bool,
+    pub clock_calibration_state: String,
     #[serde(skip_serializing_if = "is_zero_i64")]
     pub clock_offset_ns: i64,
     #[serde(skip_serializing_if = "is_zero")]
