@@ -496,7 +496,7 @@ PY
 # ---------------------------------------------------------------------------
 iperf_one_way() {
   local label="$1" extra="${2:-}" direction="${3:-upload}"
-  local json mbps
+  local json mbps latency_output
   local metrics_file="$SRV_DIR/metrics-$direction.json"
   local metrics_args=("$srv_tunnel_pid" "$cli_tunnel_pid" "$NS_SRV" "$NS_CLI" "$TAP_SRV" "$TAP_CLI")
   local profiler_srv=""
@@ -645,8 +645,12 @@ PY
   fi
   if [[ -n "$pinger" ]]; then
     wait "$pinger" || true
-    python3 "$(dirname "$PERF_METRICS_SCRIPT")/latency_metrics.py" \
-      "$SRV_DIR/ping-load-$direction.log" "$direction" || { fail 'load latency sample invalid'; return 1; }
+    latency_output=$(python3 "$(dirname "$PERF_METRICS_SCRIPT")/latency_metrics.py" \
+      "$SRV_DIR/ping-load-$direction.log" "$direction") || { fail 'load latency sample invalid'; return 1; }
+    printf '%s\\n' "$latency_output"
+    if printf '%s\\n' "$latency_output" | python3 -c 'import json,sys; line=next((x for x in sys.stdin if x.startswith("LOAD_LATENCY ")), ""); d=json.loads(line.split(" ",1)[1]) if line else {}; sys.exit(0 if d.get("loss_pct",0)>0 or d.get("p95_ms",0)>=250 else 1)'; then
+      persist_perf_failure "$direction" "$scheduler_samples"
+    fi
   fi
   # iperf3 -J 的 end.sum_received / end.sum_sent 位于 JSON 尾部；
   # 最后一个 bits_per_second 就是最终汇总速率。用 grep+awk 解析，避免
