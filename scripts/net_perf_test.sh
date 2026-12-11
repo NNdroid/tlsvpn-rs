@@ -255,29 +255,29 @@ route_path_check() {
 ping_check() {
   local label="$1" target="$2" v6="$3"
   local warmup="" warmup_attempt=0 out loss avg
-  # A single reply proves only that one path can carry traffic. With multiple
-  # TLS connections, the adaptive scheduler may still be converging and early
-  # packets can be assigned to a path that is not yet participating. Require
-  # five consecutive replies before measuring; the measured sample below
-  # remains strict (zero packet loss), with no retry or threshold relaxation.
-  # Keep enough response time for the final 200ms-interval probe: on a loaded
-  # runner its reply can arrive just after the old 2s window closes.
-  for attempt in {1..30}; do
-    if [[ "$v6" == "v6" ]]; then
-      warmup=$(ip netns exec "$NS_CLI" ping -6 -n -c 1 -W 3 "$target" 2>&1) || true
-    else
-      warmup=$(ip netns exec "$NS_CLI" ping -n -c 1 -W 3 "$target" 2>&1) || true
-    fi
-    if echo "$warmup" | grep -Eq '1 packets transmitted, 1 received'; then
-      warmup_attempt=$((warmup_attempt + 1))
-      [[ "$warmup_attempt" -ge 5 ]] && break
-    else
-      warmup_attempt=0
-    fi
-    sleep 0.2
-  done
+  # Send the same maximum of 30 probes at 200ms intervals, but do not wait
+  # three seconds serially after every lost packet. The 15s overall deadline
+  # leaves time for TAP/underlay captures and runtime diagnostics on failure.
+  # A valid warm-up still requires five replies for consecutive ICMP sequence
+  # numbers; the measured 10-packet sample below remains strict (zero loss).
+  if [[ "$v6" == "v6" ]]; then
+    warmup=$(ip netns exec "$NS_CLI" ping -6 -n -i 0.2 -c 30 -W 3 -w 15 "$target" 2>&1) || true
+  else
+    warmup=$(ip netns exec "$NS_CLI" ping -n -i 0.2 -c 30 -W 3 -w 15 "$target" 2>&1) || true
+  fi
+  warmup_attempt=$(printf '%s\n' "$warmup" | python3 -c '
+import re, sys
+seqs = [int(value) for value in re.findall(r"icmp_seq=(\d+)", sys.stdin.read())]
+best = streak = 0
+previous = None
+for sequence in seqs:
+    streak = streak + 1 if previous is not None and sequence == previous + 1 else 1
+    best = max(best, streak)
+    previous = sequence
+print(best)
+')
   if [[ "$warmup_attempt" -lt 5 ]]; then
-    log "ping $label neighbor/scheduler warm-up did not receive five consecutive replies after 30 attempts:"
+    log "ping $label neighbor/scheduler warm-up did not receive five consecutive replies among 30 probes:"
     echo "$warmup" | sed 's/^/[netperf]     /'
     fail "ping $label ($target): gateway path did not stabilize during warm-up"
     return
@@ -292,7 +292,7 @@ ping_check() {
   if [[ "${loss:-100}" == "0" || "${loss:-100}" == "0.0" ]]; then
     ok "ping $label ($target): 0% loss, avg ${avg:-?} ms (five consecutive warm-up replies)"
   else
-    log "ping $label measured output (neighbor resolved on attempt $warmup_attempt):"
+    log "ping $label measured output (neighbor resolved after ${warmup_attempt} consecutive replies):"
     echo "$out" | sed 's/^/[netperf]     /'
     fail "ping $label ($target): loss ${loss:-?}%"
   fi
@@ -365,64 +365,95 @@ PY
 }
 
 scheduler_diag() {
-  local direction="$1" ns role
+  local direction="$1" samples_file="$2"
   [[ "$PERF_CONNS" -gt 1 ]] || return 0
-  if [[ "$direction" == "upload" ]]; then
-    ns="$NS_CLI"; role="client"
-  else
-    ns="$NS_SRV"; role="server"
-  fi
+  local role
+  if [[ "$direction" == "upload" ]]; then role="client"; else role="server"; fi
 
-  ip netns exec "$ns" python3 - "$WEB_ADDR" "$WEB_AUTH" "$PERF_CONNS" "$role" "$direction" <<'PY'
-import base64, json, sys, time, urllib.request
-addr, auth, want_s, role, direction = sys.argv[1:]
-want = int(want_s)
-req = urllib.request.Request(
-    "http://" + addr + "/api/stats",
-    headers={"Authorization": "Basic " + base64.b64encode(auth.encode()).decode()},
-)
-last = None
-for _ in range(30):
-    try:
-        with urllib.request.urlopen(req, timeout=0.5) as r:
-            data = json.load(r)
-        break
-    except Exception as exc:
-        last = exc
-        time.sleep(0.05)
-else:
-    raise SystemExit(f"scheduler stats unavailable from {role}: {last}")
-rows = data.get("conns", []) if role == "client" else data.get("server_conns", [])
-rows = [r for r in rows if isinstance(r.get("scheduler"), dict)][:want]
-if len(rows) < want:
-    raise SystemExit(f"scheduler telemetry has {len(rows)}/{want} paths for {role}")
-assigned = [int((r.get("scheduler") or {}).get("assigned_bytes", 0) or 0) for r in rows]
-active = [bool((r.get("scheduler") or {}).get("active", False)) for r in rows]
-total = sum(assigned)
-if total <= 0:
-    raise SystemExit(f"scheduler assigned no bytes: {assigned}")
-# "Real payload" floor: handshake/control traffic leaves deactivated paths at
-# hundreds of bytes. 1 MiB is an order of magnitude above control-plane volume
-# and far below any striped payload share at throughput-test rates.
+  ip netns exec "$([[ "$role" == client ]] && echo "$NS_CLI" || echo "$NS_SRV")" \
+    python3 - "$PERF_CONNS" "$role" "$samples_file" <<'PY'
+import json, sys
+want, role, path = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+raw = []
+with open(path, encoding="utf-8") as f:
+    for line in f:
+        try:
+            item = json.loads(line)
+            paths = item.get("paths")
+            sampled_at = item.get("sampled_at")
+            if isinstance(paths, dict) and len(paths) == want and isinstance(sampled_at, (int, float)):
+                raw.append(item)
+        except (ValueError, TypeError):
+            pass
+if len(raw) < 2:
+    raise SystemExit(f"scheduler sampler captured only {len(raw)} valid snapshots for {role}")
+# conn_id, not response-array position, identifies a physical connection.
+# Ignore incomplete snapshots and compare only the same connection set.
+ids = set(raw[0]["paths"])
+samples = [item for item in raw if set(item["paths"]) == ids]
+if len(samples) < 2:
+    raise SystemExit(f"scheduler sampler did not retain a stable {want}-path identity set for {role}")
+ordered = sorted(ids)
+first = samples[0]["paths"]
+last = samples[-1]["paths"]
+base = {key: int(first[key]["assigned"]) for key in ordered}
+final = {key: int(last[key]["assigned"]) for key in ordered}
+assigned = {key: max(0, final[key] - base[key]) for key in ordered}
 real_payload = 1 << 20
-participating = [i for i in range(want) if assigned[i] >= real_payload]
-starved = [i for i in range(want) if active[i] and assigned[i] < real_payload]
-print(f"[netperf] scheduler {direction}/{role}: assigned={assigned} active={active} participating={participating}")
-# The adaptive target may intentionally be lower than PERF_CONNS when
-# demand/candidate health does not justify activating every physical socket.
-# Require real payload, then validate every currently active path below.
+active_during = {key: False for key in ordered}
+for item in samples[1:]:
+    sample = item["paths"]
+    progressed = sum(max(0, int(sample[key]["assigned"]) - base[key]) for key in ordered)
+    if progressed >= real_payload:
+        for key in ordered:
+            active_during[key] = active_during[key] or bool(sample[key]["active"])
+# Preserve the strict any-active gate, but report how long each path was
+# continuously marked active and how many bytes it received during that run.
+# This distinguishes sustained starvation from a brief active-set transition.
+active_windows = {}
+for key in ordered:
+    runs = []
+    start = None
+    for index, item in enumerate(samples):
+        if item["paths"][key]["active"]:
+            if start is None:
+                start = index
+        elif start is not None:
+            end = index - 1
+            runs.append((
+                float(samples[end]["sampled_at"]) - float(samples[start]["sampled_at"]),
+                max(0, int(samples[end]["paths"][key]["assigned"]) -
+                    int(samples[start]["paths"][key]["assigned"])),
+            ))
+            start = None
+    if start is not None:
+        end = len(samples) - 1
+        runs.append((
+            float(samples[end]["sampled_at"]) - float(samples[start]["sampled_at"]),
+            max(0, int(samples[end]["paths"][key]["assigned"]) -
+                int(samples[start]["paths"][key]["assigned"])),
+        ))
+    longest = max(runs, default=(0.0, 0), key=lambda run: run[0])
+    active_windows[key] = {
+        "active_samples": sum(bool(item["paths"][key]["active"]) for item in samples),
+        "longest_active_s": round(longest[0], 3),
+        "assigned_in_longest_active": longest[1],
+    }
+participating = [key for key in ordered if assigned[key] >= real_payload]
+starved = [key for key in ordered if active_during[key] and assigned[key] < real_payload]
+total = sum(assigned.values())
+print(f"[netperf] scheduler load-sample {role}: samples={len(samples)} assigned_delta={assigned} active_during={active_during} active_windows={active_windows} participating={participating}")
+if total <= 0:
+    raise SystemExit(f"scheduler assigned no bytes during transfer: {assigned}")
 if not participating:
     raise SystemExit(f"adaptive scheduler has no participating path (>= {real_payload} bytes): {assigned}")
 if starved:
     raise SystemExit(f"adaptive scheduler active-but-starved paths {starved}: {assigned}")
 if len(participating) > 1:
-    # auto uses capacity-weighted WFQ, not equal-share striping. Its regression
-    # test explicitly permits up to 20:1 capacity ratios (95.24% max share).
-    # Keep a 96% ceiling to catch near-total starvation without rejecting
-    # legitimate asymmetric path capacities.
-    worst = max(assigned[i] for i in participating) / sum(assigned[i] for i in participating)
+    # Capacity-weighted WFQ permits substantial asymmetry; 96% catches near-total starvation.
+    worst = max(assigned[key] for key in participating) / sum(assigned[key] for key in participating)
     if worst > 0.96:
-        raise SystemExit(f"adaptive scheduler path monopoly {worst * 100:.1f}% among participating paths: {assigned}")
+        raise SystemExit(f"adaptive scheduler path monopoly {worst * 100:.1f}% during transfer: {assigned}")
 PY
 }
 
@@ -435,7 +466,9 @@ iperf_one_way() {
   local json mbps
   local metrics_file="$SRV_DIR/metrics-$direction.json"
   local metrics_args=("$srv_tunnel_pid" "$cli_tunnel_pid" "$NS_SRV" "$NS_CLI" "$TAP_SRV" "$TAP_CLI")
-  local profiler=""
+  local profiler_srv=""
+  local profiler_cli=""
+  local perf_tool=""
   local pinger=""
   if [[ "${PERF_LATENCY:-0}" == 1 ]]; then
     ip netns exec "$NS_CLI" ping -n -i 0.05 -c "$((IPERF_SECONDS * 20))" -w "$((IPERF_SECONDS + 2))" "$GW_V4" \
@@ -445,18 +478,25 @@ iperf_one_way() {
   fi
   if [[ -n "${PERF_PROFILE_DIR:-}" && "${PERF_PROFILE_CPU:-1}" == 1 ]]; then
     mkdir -p "$PERF_PROFILE_DIR"
-    local perf_tool="${PERF_TOOL:-perf}"
+    perf_tool="${PERF_TOOL:-perf}"
     if ! "$perf_tool" stat -e cpu-clock -- true >/dev/null 2>&1; then
       for tool in /usr/lib/linux-tools/*/perf; do
         if [[ -x "$tool" ]] && "$tool" stat -e cpu-clock -- true >/dev/null 2>&1; then perf_tool="$tool"; break; fi
       done
     fi
     if "$perf_tool" stat -e cpu-clock -- true >/dev/null 2>&1; then
-      "$perf_tool" record -e cpu-clock -F 99 -g --call-graph fp -p "$srv_tunnel_pid,$cli_tunnel_pid" \
-        -o "$PERF_PROFILE_DIR/$direction.data" -- sleep "$IPERF_SECONDS" \
-        >"$PERF_PROFILE_DIR/$direction-perf.log" 2>&1 &
-      profiler=$!
-      PIDS+=("$profiler")
+      # Keep endpoint samples separate. A combined PID list makes client and
+      # server stacks indistinguishable in the same report and flame graph.
+      "$perf_tool" record -e cpu-clock -F 99 -g --call-graph fp -p "$srv_tunnel_pid" \
+        -o "$PERF_PROFILE_DIR/$direction-server.data" -- sleep "$IPERF_SECONDS" \
+        >"$PERF_PROFILE_DIR/$direction-server-perf.log" 2>&1 &
+      profiler_srv=$!
+      PIDS+=("$profiler_srv")
+      "$perf_tool" record -e cpu-clock -F 99 -g --call-graph fp -p "$cli_tunnel_pid" \
+        -o "$PERF_PROFILE_DIR/$direction-client.data" -- sleep "$IPERF_SECONDS" \
+        >"$PERF_PROFILE_DIR/$direction-client-perf.log" 2>&1 &
+      profiler_cli=$!
+      PIDS+=("$profiler_cli")
     else
       echo 'PERF_PROFILE SKIP: perf tool or CPU-clock permission unavailable' | tee "$PERF_PROFILE_DIR/SKIP.txt"
     fi
@@ -464,23 +504,94 @@ iperf_one_way() {
   python3 "$PERF_METRICS_SCRIPT" start "$metrics_file" "$direction" "${metrics_args[@]}" || {
     fail "could not sample VPN CPU/TAP counters before $direction"; return 1;
   }
+  local scheduler_samples="$SRV_DIR/scheduler-$direction.jsonl"
+  local scheduler_sampler=""
+  if [[ "$PERF_CONNS" -gt 1 ]]; then
+    local scheduler_ns scheduler_role
+    if [[ "$direction" == "upload" ]]; then scheduler_ns="$NS_CLI"; scheduler_role="client"
+    else scheduler_ns="$NS_SRV"; scheduler_role="server"; fi
+    ip netns exec "$scheduler_ns" python3 - "$WEB_ADDR" "$WEB_AUTH" "$PERF_CONNS" "$scheduler_role" <<'PY' >"$scheduler_samples" &
+import base64, json, sys, time, urllib.request
+addr, auth, want_s, role = sys.argv[1:]
+want = int(want_s)
+req = urllib.request.Request(
+    "http://" + addr + "/api/stats",
+    headers={"Authorization": "Basic " + base64.b64encode(auth.encode()).decode()},
+)
+while True:
+    try:
+        with urllib.request.urlopen(req, timeout=0.25) as response:
+            data = json.load(response)
+        rows = data.get("conns", []) if role == "client" else data.get("server_conns", [])
+        paths = {}
+        for row in rows:
+            scheduler = row.get("scheduler")
+            conn_id = row.get("conn_id")
+            if not isinstance(scheduler, dict) or not isinstance(conn_id, str) or not conn_id:
+                continue
+            assigned_bytes = scheduler.get("assigned_bytes")
+            active = scheduler.get("active")
+            if not isinstance(assigned_bytes, int) or isinstance(assigned_bytes, bool):
+                continue
+            if not isinstance(active, bool):
+                continue
+            if conn_id in paths:
+                paths = {}
+                break
+            paths[conn_id] = {
+                "assigned": assigned_bytes,
+                "active": active,
+            }
+        # A complete, uniquely keyed snapshot is required; array order is not identity.
+        if len(paths) == want:
+            print(json.dumps({"sampled_at": time.monotonic(), "paths": paths}, separators=(",", ":")), flush=True)
+    except Exception:
+        pass
+    time.sleep(0.05)
+PY
+    scheduler_sampler=$!
+    PIDS+=("$scheduler_sampler")
+  fi
   json=$(ip netns exec "$NS_CLI" iperf3 -c "$GW_V4" -p "$((PORT + 1))" -t "$IPERF_SECONDS" -J $extra 2>/dev/null) || {
+    if [[ -n "$scheduler_sampler" ]]; then
+      kill "$scheduler_sampler" 2>/dev/null || true
+      wait "$scheduler_sampler" 2>/dev/null || true
+      PIDS=("${PIDS[@]:0:${#PIDS[@]}-1}")
+    fi
     fail "iperf3 $label: transfer failed"; return 1;
   }
+  if [[ -n "$scheduler_sampler" ]]; then
+    kill "$scheduler_sampler" 2>/dev/null || true
+    wait "$scheduler_sampler" 2>/dev/null || true
+    PIDS=("${PIDS[@]:0:${#PIDS[@]}-1}")
+  fi
   python3 "$PERF_METRICS_SCRIPT" finish "$metrics_file" "$direction" "${metrics_args[@]}" || {
     fail "could not sample VPN CPU/TAP counters after $direction"; return 1;
   }
-  if [[ -n "$profiler" ]]; then
-    wait "$profiler" || { fail 'perf record failed'; return 1; }
-    # perf creates root-owned mode-0600 data; the CI artifact uploader is not root.
-    chmod a+r "$PERF_PROFILE_DIR/$direction.data"
-    "$perf_tool" report --stdio -i "$PERF_PROFILE_DIR/$direction.data" \
-      > "$PERF_PROFILE_DIR/$direction-report.txt"
-    "$perf_tool" script -i "$PERF_PROFILE_DIR/$direction.data" \
-      > "$PERF_PROFILE_DIR/$direction-stacks.txt"
-    python3 "$(dirname "$PERF_METRICS_SCRIPT")/perf_flame.py" \
-      "$PERF_PROFILE_DIR/$direction-stacks.txt" "$PERF_PROFILE_DIR/$direction-flame.svg"
-    echo "PERF_PROFILE captured direction=$direction"
+  if [[ -n "$profiler_srv" || -n "$profiler_cli" ]]; then
+    local profile_role profile_pid profile_data
+    for profile_role in server client; do
+      if [[ "$profile_role" == server ]]; then
+        profile_pid="$profiler_srv"
+      else
+        profile_pid="$profiler_cli"
+      fi
+      [[ -n "$profile_pid" ]] || continue
+      wait "$profile_pid" || { fail "perf record failed ($direction/$profile_role)"; return 1; }
+      # perf creates root-owned mode-0600 data; the CI artifact uploader is not root.
+      profile_data="$PERF_PROFILE_DIR/$direction-$profile_role.data"
+      chmod a+r "$profile_data"
+      "$perf_tool" report --stdio --sort comm,dso,symbol -i "$profile_data" \
+        > "$PERF_PROFILE_DIR/$direction-$profile_role-report.txt"
+      "$perf_tool" script -i "$profile_data" \
+        > "$PERF_PROFILE_DIR/$direction-$profile_role-stacks.txt"
+      "$perf_tool" buildid-list -i "$profile_data" \
+        > "$PERF_PROFILE_DIR/$direction-$profile_role-buildids.txt" 2>&1 || true
+      python3 "$(dirname "$PERF_METRICS_SCRIPT")/perf_flame.py" \
+        "$PERF_PROFILE_DIR/$direction-$profile_role-stacks.txt" \
+        "$PERF_PROFILE_DIR/$direction-$profile_role-flame.svg"
+      echo "PERF_PROFILE captured direction=$direction endpoint=$profile_role"
+    done
   fi
   if [[ -n "$pinger" ]]; then
     wait "$pinger" || true
@@ -515,7 +626,7 @@ iperf_one_way() {
       grep -E '"(error|bytes|bits_per_second|retransmits)"' | tail -24 |
       sed 's/^/[netperf]     /' || true
   fi
-  if ! scheduler_diag "$direction"; then
+  if ! scheduler_diag "$direction" "$scheduler_samples"; then
     fail "adaptive scheduler utilization gate failed ($direction, conns=$PERF_CONNS)"
     return 1
   fi
