@@ -577,6 +577,8 @@ impl SchedulerBackendState {
             retrans_delta: self.retrans_delta.load(Ordering::Relaxed),
             ret_congest_us: self.ret_congest_us.load(Ordering::Relaxed),
             probe_at_ms: self.probe_updated_at.load(Ordering::Relaxed),
+            absolute_one_way_delay_available: false,
+            clock_calibration_state: "unavailable".to_string(),
             clock_offset_ns: self.clock_offset_ns.load(Ordering::Relaxed),
             clock_offset_unc_us: self.clock_offset_unc_us.load(Ordering::Relaxed),
             clock_offset_converged: self.clock_offset_converged.load(Ordering::Relaxed),
