@@ -981,16 +981,15 @@ impl ClockOffsetScheduler {
         let _ = self.stop_tx.try_send(());
     }
 
-    /// 当前估计：θ(ns)、不确定度 U(µs)、是否可信。
+    /// Absolute clock calibration is unavailable without an independent
+    /// synchronization source or a defensible path-asymmetry bound. The internal
+    /// four-timestamp statistic includes both clock offset and path asymmetry;
+    /// statistical convergence/MAD is not a calibration error bound.
+    ///
+    /// Keep the tuple API for compatibility, but never publish the composite
+    /// observation as a trustworthy clock offset.
     pub fn theta_ns(&self) -> (i64, u64, bool) {
-        if !self.publish.converged.load(Ordering::Relaxed) {
-            return (0, 0, false);
-        }
-        (
-            self.publish.theta_ns.load(Ordering::Relaxed),
-            self.publish.unc_us.load(Ordering::Relaxed),
-            true,
-        )
+        (0, 0, false)
     }
 
     pub fn on_frame(&self, payload: &[u8], _src_conn: usize) {
