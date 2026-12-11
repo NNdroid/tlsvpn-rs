@@ -83,6 +83,8 @@ pub trait ProbeTarget: Send + Sync + 'static {
     /// 非阻塞投递探针帧载荷到该连接的 probe_ch。返回是否投递成功（false = 通道满，
     /// 调用方移除 pending，对齐 Go 的 select-default-delete）。
     fn push_probe(&self, payload: Vec<u8>) -> bool;
+    /// Atomic per-backend telemetry state used by the directional measurement publisher.
+    fn scheduler_state(&self) -> &crate::adaptive_multipath::SchedulerBackendState;
     /// 发布 RTT 探针分解结果到 Backend 原子。fwd/ret 为 None 表示该方向本轮
     /// 无测量（不覆盖旧值，对齐 Go recomputeAll 的 `if f, ok := fwdRaw[i]`）。
     /// 选路 rank 为**有效值**（max(decayed-min 地板, recent-typical − 抖动容差)）
