@@ -3,9 +3,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 // v4 绑定内层 AEAD AAD 到帧头 padLen（数据帧）与 FEC parity 描述符（校验帧）。
 // v5 新增 0x07 active-paths 控制帧：两端周期广播调度器选中的 connIndex 位图，
-// 对端面板据此标注对端活跃连接。未知控制 kind 一律断链，混合 v5/v6 无法互连。
+// 对端面板据此标注对端活跃连接。未知控制 kind 一律断链，混合 v6/v7 无法互连。
 // v6 requires a TLS-exporter HMAC over the exact successful HandshakeResp JSON bytes.
-// Missing proofs are rejected; there is no v5 downgrade or rolling-upgrade path.
+// v7 defines directional measurement probe/reply frames with monotonic sender timestamps.
+// Missing proofs are rejected; there is no v6 downgrade or rolling-upgrade path.
 pub const PROTOCOL_VERSION: i64 = 7;
 
 pub const CONTROL_KIND_FEC_PARITY: u8 = 0x01;
