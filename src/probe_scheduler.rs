@@ -323,6 +323,7 @@ impl RttProbeScheduler {
         loop {
             select! {
                 recv(kick_rx) -> _ => {
+                    self.sweep_directional_loss(&mut state);
                     if self.enabled.load(Ordering::Relaxed) {
                         // kick 语义=拓扑可能变了（后端注册/stall 恢复）：置满收敛
                         // 爆发，让新路径的全生成集在数百毫秒内覆盖，而不是等轮转
@@ -345,12 +346,21 @@ impl RttProbeScheduler {
                     RTT_PROBE_BASE_INTERVAL_MS,
                     RTT_PROBE_JITTER_MS,
                 ))) -> _ => {
+                    self.sweep_directional_loss(&mut state);
                     if self.enabled.load(Ordering::Relaxed) {
                         self.issue_round(&mut state);
                     }
                 }
             }
         }
+    }
+
+    fn sweep_directional_loss(&self, state: &mut RttState) {
+        let now = Instant::now();
+        state.inbound_seq.sweep(now);
+        state.return_seq.sweep(now);
+        self.publish_sequence_snapshot(state.inbound_seq.snapshot(), true);
+        self.publish_sequence_snapshot(state.return_seq.snapshot(), false);
     }
 
     fn issue_round(&self, state: &mut RttState) {
