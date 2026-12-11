@@ -503,13 +503,55 @@ impl RttProbeScheduler {
         }
     }
 
+    fn publish_sequence_snapshot(
+        &self,
+        snapshot: crate::directional_metrics::DirectionalSequenceSnapshot,
+        peer_probe: bool,
+    ) {
+        let total = snapshot.received.saturating_add(snapshot.lost);
+        let loss_ppm = if total == 0 {
+            0
+        } else {
+            ((snapshot.lost as f64 / total as f64) * 1_000_000.0) as u64
+        };
+        for index in (self.active_conns)() {
+            if let Some(backend) = (self.resolve)(index) {
+                let metrics = backend.scheduler_state();
+                if peer_probe {
+                    metrics.peer_probe_loss_ppm.store(loss_ppm, Ordering::Relaxed);
+                    metrics.peer_probe_received.store(snapshot.received, Ordering::Relaxed);
+                    metrics.peer_probe_lost.store(snapshot.lost, Ordering::Relaxed);
+                    metrics.peer_probe_duplicates.store(snapshot.duplicates, Ordering::Relaxed);
+                    metrics.peer_probe_reordered.store(snapshot.reordered, Ordering::Relaxed);
+                    metrics.peer_probe_late.store(snapshot.late, Ordering::Relaxed);
+                    metrics.peer_probe_pending.store(snapshot.pending, Ordering::Relaxed);
+                } else {
+                    metrics.reply_probe_loss_ppm.store(loss_ppm, Ordering::Relaxed);
+                    metrics.reply_probe_received.store(snapshot.received, Ordering::Relaxed);
+                    metrics.reply_probe_lost.store(snapshot.lost, Ordering::Relaxed);
+                    metrics.reply_probe_duplicates.store(snapshot.duplicates, Ordering::Relaxed);
+                    metrics.reply_probe_reordered.store(snapshot.reordered, Ordering::Relaxed);
+                    metrics.reply_probe_late.store(snapshot.late, Ordering::Relaxed);
+                    metrics.reply_probe_pending.store(snapshot.pending, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
     /// 收到对端探针请求：按 reply_on 把回包注入目标连接。
     fn respond(&self, state: &mut RttState, fr: RttFrame) {
         let now = Instant::now();
         state.inbound_seq.observe(fr.epoch, fr.nonce, now);
         state.inbound_seq.sweep(now);
-        let _ = state.inbound_variation.entry(fr.src_conn).or_default()
-            .observe(fr.epoch, fr.nonce, fr.send_ts, fr.recv_at_ns);
+        self.publish_sequence_snapshot(state.inbound_seq.snapshot(), true);
+        let variation = state.inbound_variation.entry(fr.src_conn).or_default();
+        let _ = variation.observe(fr.epoch, fr.nonce, fr.send_ts, fr.recv_at_ns);
+        if let Some(b) = (self.resolve)(fr.src_conn) {
+            let metrics = b.scheduler_state();
+            metrics.rx_probe_delay_variation_ns.store(variation.last_ns, Ordering::Relaxed);
+            metrics.rx_probe_delay_variation_ewma_ns.store(variation.ewma_ns, Ordering::Relaxed);
+            metrics.rx_probe_delay_variation_samples.store(variation.count, Ordering::Relaxed);
+        }
         let Some(b) = (self.resolve)(fr.reply_on as usize) else {
             return;
         };
@@ -540,10 +582,23 @@ impl RttProbeScheduler {
         let now = Instant::now();
         state.return_seq.observe(fr.epoch, fr.nonce, now);
         state.return_seq.sweep(now);
-        let _ = state.forward_variation.entry(p.src_conn).or_default()
-            .observe(fr.epoch, fr.nonce, fr.send_ts, fr.peer_recv_ns);
-        let _ = state.reverse_variation.entry(p.reply_on).or_default()
-            .observe(fr.epoch, fr.nonce, fr.peer_send_ns, recv_ns);
+        self.publish_sequence_snapshot(state.return_seq.snapshot(), false);
+        let forward = state.forward_variation.entry(p.src_conn).or_default();
+        let _ = forward.observe(fr.epoch, fr.nonce, fr.send_ts, fr.peer_recv_ns);
+        if let Some(b) = (self.resolve)(p.src_conn) {
+            let metrics = b.scheduler_state();
+            metrics.tx_delay_variation_ns.store(forward.last_ns, Ordering::Relaxed);
+            metrics.tx_delay_variation_ewma_ns.store(forward.ewma_ns, Ordering::Relaxed);
+            metrics.tx_delay_variation_samples.store(forward.count, Ordering::Relaxed);
+        }
+        let reverse = state.reverse_variation.entry(p.reply_on).or_default();
+        let _ = reverse.observe(fr.epoch, fr.nonce, fr.peer_send_ns, recv_ns);
+        if let Some(b) = (self.resolve)(p.reply_on) {
+            let metrics = b.scheduler_state();
+            metrics.rx_reply_delay_variation_ns.store(reverse.last_ns, Ordering::Relaxed);
+            metrics.rx_reply_delay_variation_ewma_ns.store(reverse.ewma_ns, Ordering::Relaxed);
+            metrics.rx_reply_delay_variation_samples.store(reverse.count, Ordering::Relaxed);
+        }
         let mut rtt = recv_ns - fr.send_ts;
         if rtt == 0 {
             rtt = 1; // 同机回环/同纳秒收发：clamp 到 1ns，防止 decay 存 0 与"未测量"哨兵混淆
