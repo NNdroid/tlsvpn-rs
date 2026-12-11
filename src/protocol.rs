@@ -374,6 +374,12 @@ mod tests {
         assert_eq!(control_kind(&[CONTROL_KIND_FEC_PARITY]).unwrap(), 0x01);
         assert_eq!(control_kind(&[CONTROL_KIND_FEC_MODE]).unwrap(), 0x02);
         assert_eq!(control_kind(&[CONTROL_KIND_ACTIVE_PATHS]).unwrap(), 0x07);
+        assert_eq!(control_kind(&[CONTROL_KIND_MEASUREMENT_PROBE]).unwrap(), 0x08);
+        assert_eq!(control_kind(&[CONTROL_KIND_MEASUREMENT_REPLY]).unwrap(), 0x09);
+        assert!(control_kind(&[CONTROL_KIND_RTT_PROBE]).is_err());
+        assert!(control_kind(&[CONTROL_KIND_RTT_REPLY]).is_err());
+        assert!(control_kind(&[CONTROL_KIND_CLOCK_PROBE]).is_err());
+        assert!(control_kind(&[CONTROL_KIND_CLOCK_REPLY]).is_err());
         assert!(control_kind(&[0x7f]).is_err());
         assert!(control_kind(&[]).is_err());
     }
