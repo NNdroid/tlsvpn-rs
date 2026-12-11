@@ -16,13 +16,19 @@ run_case() {
   # healthy paths for that sample. Treat a gate trip as an invalid sample and
   # redraw it (same contract as crypto_backend_ab.sh's rc=75 retries).
   local attempt rc
+  mkdir -p "$out/diagnostics"
   for ((attempt = 1; attempt <= 3; attempt++)); do
-    echo "DATAPLANE_CASE name=$name pair=$pair seconds=$seconds flags=$* attempt=$attempt" | tee "$log"
+    if (( attempt == 1 )); then
+      echo "DATAPLANE_CASE name=$name pair=$pair seconds=$seconds flags=$* attempt=$attempt" | tee "$log"
+    else
+      echo "DATAPLANE_CASE name=$name pair=$pair seconds=$seconds flags=$* attempt=$attempt" | tee -a "$log"
+    fi
     set +e
     env TLSVPN_RX_OWNED=0 TLSVPN_TX_BATCH=0 TLSVPN_RX_COMPACT=0 TLSVPN_SWITCH_BATCH=0 \
       TLSVPN_PORT_DISPATCH=0 \
       TLSVPN_TX_BATCH_SIZE=8 TLSVPN_RX_BATCH_SIZE=16 TLSVPN_RX_BYPASS=1 PERF_CONNS=1 \
       PERF_LATENCY=1 IPERF_SECONDS="$seconds" BIN_SRV="$srv_bin" BIN_CLI="$cli_bin" \
+      PERF_DIAG_DIR="$out/diagnostics" PERF_DIAG_CAPTURE=1 PERF_CASE_NAME="$name-$pair-attempt$attempt" \
       FLAVOR_SRV="$srv" FLAVOR_CLI="$cli" "$@" timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh 2>&1 | tee -a "$log"
     rc=${PIPESTATUS[0]}
     set -e
