@@ -262,7 +262,7 @@ mod server_response_proof_tests {
     #[test]
     fn response_proof_binds_exact_wire_json_and_exporter() {
         let exporter = [0x42u8; PSK_PROOF_LEN];
-        let unsigned = br#"{"server_proof":"","protocol_version":6,"success":true,"ipv4":"10.0.0.2"}"#;
+        let unsigned = br#"{"server_proof":"","protocol_version":7,"success":true,"ipv4":"10.0.0.2"}"#;
         let proof = server_response_proof_hex(unsigned, &exporter).unwrap();
         let raw = format!(
             r#"{{"server_proof":"{}","protocol_version":6,"success":true,"ipv4":"10.0.0.2"}}"#,
