@@ -260,6 +260,21 @@ mod tests {
     }
 
     #[test]
+    fn oversized_gaps_keep_independent_deadlines() {
+        let mut tracker = DirectionalSequenceTracker::default();
+        let now = Instant::now();
+        tracker.observe(9, 1, now);
+        tracker.observe(9, 5000, now);
+        tracker.observe(9, 10000, now + Duration::from_millis(1900));
+
+        tracker.sweep(now + Duration::from_millis(2100));
+        assert_eq!((tracker.snapshot().lost, tracker.snapshot().pending), (4998, 4999));
+
+        tracker.sweep(now + Duration::from_secs(4));
+        assert_eq!((tracker.snapshot().lost, tracker.snapshot().pending), (9997, 0));
+    }
+
+    #[test]
     fn variation_tracker_ignores_reordered_samples_and_resets_epoch() {
         let mut tracker = DirectionalVariationTracker::default();
         assert_eq!(tracker.observe(1, 1, 100, 200), None);
