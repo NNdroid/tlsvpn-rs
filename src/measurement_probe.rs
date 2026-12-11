@@ -80,9 +80,7 @@ pub fn parse_measurement_probe_frame(payload: &[u8]) -> Result<MeasurementProbeF
 }
 
 pub fn is_measurement_probe_frame(payload: &[u8]) -> bool {
-    payload.len() == MEASUREMENT_PROBE_WIRE_LEN
-        && (payload[OFF_KIND] == CONTROL_KIND_MEASUREMENT_PROBE
-            || payload[OFF_KIND] == CONTROL_KIND_MEASUREMENT_REPLY)
+    parse_measurement_probe_frame(payload).is_ok()
 }
 
 pub fn patch_measurement_send_ts_at(send_buffer: &mut [u8], frame_start: usize, now_ns: u64) {
