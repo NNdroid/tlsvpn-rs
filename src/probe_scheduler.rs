@@ -62,13 +62,13 @@ const RTT_PROBE_JITTER_ALLOW_MAX_US: i64 = 5000;
 const CLOCK_OFFSET_BASE_INTERVAL_MS: u64 = 500;
 const CLOCK_OFFSET_JITTER_MS: u64 = 250;
 
-/// 判 θ 可信所需最少样本数。
+/// 判复合统计量稳定所需最少样本数（不代表时钟校准可信）。
 const CLOCK_OFFSET_MIN_SAMPLES: usize = 8;
 /// 样本环形缓冲容量上限。
 const CLOCK_OFFSET_SAMPLE_CAP: usize = 256;
 /// MAD→标准差的正态一致性常数（1/0.6745）。
 const CLOCK_OFFSET_MAD_SCALE: f64 = 1.4826;
-/// 判 θ 可用的残余不确定度上限（µs）。
+/// 复合统计量的样本离散度阈值（µs），不是时钟校准误差界。
 const CLOCK_OFFSET_UNCERTAINTY_MAX_US: u64 = 2000;
 
 /// 选路层编码零点（µs）——与 routing_policy::ONE_WAY_RANK_ZERO_US 一致，此处
@@ -774,7 +774,7 @@ pub struct ClockPublish {
     pub converged: AtomicBool,
 }
 
-/// 维护样本缓冲，线性最小化估计 θ（ns，A 相对 B）+ 不确定度 U（µs）。
+/// 维护样本缓冲，估计 θ+(F-R)/2 复合统计量及样本离散度；不是时钟校准器。
 struct ClockEstimator {
     samples: Vec<OffsetSample>,
     head: usize, // 环形游标
@@ -840,7 +840,7 @@ impl ClockEstimator {
         if n < CLOCK_OFFSET_MIN_SAMPLES {
             return;
         }
-        // 每个往返给出一个 θ 约束：θ_i = ((t2-t1) - (t4-t3))/2 = (B-F)/2。
+        // 每个往返给出一个复合观测：((t2-t1) - (t4-t3))/2 = θ+(F-R)/2。
         let now = Instant::now();
         let mut est: Vec<i64> = Vec::with_capacity(n);
         for s in &self.samples {
