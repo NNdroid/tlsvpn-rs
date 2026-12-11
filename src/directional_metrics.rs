@@ -42,6 +42,144 @@ pub fn nearest_rank_percentile(values: &[u64], percentile: u8) -> Option<u64> {
     sorted.get(rank - 1).copied()
 }
 
+
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+pub const DIRECTIONAL_REORDER_DEADLINE: Duration = Duration::from_secs(2);
+pub const DIRECTIONAL_SEQUENCE_HISTORY: u32 = 4096;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DirectionalSequenceSnapshot {
+    pub received: u64,
+    pub lost: u64,
+    pub duplicates: u64,
+    pub reordered: u64,
+    pub late: u64,
+    pub pending: u64,
+}
+
+pub struct DirectionalSequenceTracker {
+    epoch: u32,
+    highest: u32,
+    seen: HashSet<u32>,
+    missing: HashMap<u32, Instant>,
+    stats: DirectionalSequenceSnapshot,
+}
+
+impl Default for DirectionalSequenceTracker {
+    fn default() -> Self {
+        Self {
+            epoch: 0,
+            highest: 0,
+            seen: HashSet::with_capacity(DIRECTIONAL_SEQUENCE_HISTORY as usize),
+            missing: HashMap::with_capacity(64),
+            stats: DirectionalSequenceSnapshot::default(),
+        }
+    }
+}
+
+impl DirectionalSequenceTracker {
+    pub fn snapshot(&self) -> DirectionalSequenceSnapshot { self.stats }
+
+    pub fn observe(&mut self, epoch: u32, sequence: u32, now: Instant) {
+        if epoch == 0 || sequence == 0 { return; }
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.highest = 0;
+            self.seen.clear();
+            self.missing.clear();
+            self.stats = DirectionalSequenceSnapshot::default();
+        }
+        if self.seen.contains(&sequence) {
+            self.stats.duplicates += 1;
+            return;
+        }
+        if let Some(missing_at) = self.missing.remove(&sequence) {
+            if now.duration_since(missing_at) <= DIRECTIONAL_REORDER_DEADLINE {
+                self.seen.insert(sequence);
+                self.stats.received += 1;
+                self.stats.reordered += 1;
+            } else {
+                self.stats.lost += 1;
+                self.stats.late += 1;
+            }
+            self.prune();
+            return;
+        }
+        if sequence <= self.highest {
+            self.stats.late += 1;
+            return;
+        }
+        let gap = sequence - self.highest - 1;
+        if gap > DIRECTIONAL_SEQUENCE_HISTORY {
+            self.stats.lost += u64::from(gap - DIRECTIONAL_SEQUENCE_HISTORY);
+            let start = sequence - DIRECTIONAL_SEQUENCE_HISTORY;
+            for missing in start..sequence { self.missing.insert(missing, now); }
+        } else {
+            for missing in (self.highest + 1)..sequence { self.missing.insert(missing, now); }
+        }
+        self.highest = sequence;
+        self.seen.insert(sequence);
+        self.stats.received += 1;
+        self.prune();
+    }
+
+    pub fn sweep(&mut self, now: Instant) {
+        let expired: Vec<u32> = self.missing.iter()
+            .filter(|(_, at)| now.duration_since(**at) >= DIRECTIONAL_REORDER_DEADLINE)
+            .map(|(seq, _)| *seq).collect();
+        for seq in expired {
+            self.missing.remove(&seq);
+            self.stats.lost += 1;
+        }
+        self.prune();
+    }
+
+    fn prune(&mut self) {
+        if self.highest > DIRECTIONAL_SEQUENCE_HISTORY {
+            let floor = self.highest - DIRECTIONAL_SEQUENCE_HISTORY;
+            self.seen.retain(|seq| *seq >= floor);
+        }
+        self.stats.pending = self.missing.len() as u64;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VariationSample { epoch: u32, sequence: u32, send_ns: u64, recv_ns: u64 }
+
+#[derive(Default)]
+pub struct DirectionalVariationTracker {
+    last: Option<VariationSample>,
+    pub count: u64,
+    pub last_ns: i64,
+    pub ewma_ns: i64,
+}
+
+impl DirectionalVariationTracker {
+    pub fn observe(&mut self, epoch: u32, sequence: u32, send_ns: u64, recv_ns: u64) -> Option<i64> {
+        if epoch == 0 || sequence == 0 || send_ns == 0 || recv_ns == 0 { return None; }
+        let current = VariationSample { epoch, sequence, send_ns, recv_ns };
+        let Some(previous) = self.last else { self.last = Some(current); return None; };
+        if previous.epoch != epoch {
+            self.last = Some(current);
+            self.count = 0;
+            self.last_ns = 0;
+            self.ewma_ns = 0;
+            return None;
+        }
+        if sequence <= previous.sequence { return None; }
+        let variation = delay_variation_ns(previous.send_ns, send_ns, previous.recv_ns, recv_ns)?;
+        self.last = Some(current);
+        self.count += 1;
+        self.last_ns = variation;
+        self.ewma_ns = if self.count == 1 { variation } else {
+            ((i128::from(self.ewma_ns) + i128::from(variation)) / 2) as i64
+        };
+        Some(variation)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,6 +197,37 @@ mod tests {
         assert!((directional_loss_ratio(96, 4).unwrap() - 0.04).abs() < 1e-12);
         assert_eq!(directional_loss_ratio(0, 0), None);
         assert_eq!(directional_loss_ratio(u64::MAX, 1), None);
+    }
+
+    #[test]
+    fn sequence_tracker_handles_reorder_duplicate_and_late_without_rewriting_loss() {
+        let mut tracker = DirectionalSequenceTracker::default();
+        let now = Instant::now();
+        tracker.observe(7, 1, now);
+        tracker.observe(7, 3, now);
+        assert_eq!(tracker.snapshot().pending, 1);
+        tracker.observe(7, 2, now + Duration::from_millis(100));
+        let s = tracker.snapshot();
+        assert_eq!((s.received, s.reordered, s.lost), (3, 1, 0));
+        tracker.observe(7, 3, now + Duration::from_millis(110));
+        assert_eq!(tracker.snapshot().duplicates, 1);
+        tracker.observe(7, 5, now + Duration::from_millis(200));
+        tracker.sweep(now + DIRECTIONAL_REORDER_DEADLINE + Duration::from_millis(300));
+        assert_eq!(tracker.snapshot().lost, 1);
+        tracker.observe(7, 4, now + Duration::from_secs(3));
+        let s = tracker.snapshot();
+        assert_eq!((s.lost, s.late), (1, 1));
+        assert!(directional_loss_ratio(s.received, s.lost).unwrap() > 0.0);
+    }
+
+    #[test]
+    fn variation_tracker_ignores_reordered_samples_and_resets_epoch() {
+        let mut tracker = DirectionalVariationTracker::default();
+        assert_eq!(tracker.observe(1, 1, 100, 200), None);
+        assert_eq!(tracker.observe(1, 2, 1_000_000_100, 1_012_000_200), Some(12_000_000));
+        assert_eq!(tracker.observe(1, 1, 100, 200), None);
+        assert_eq!(tracker.observe(2, 1, 5, 5), None);
+        assert_eq!(tracker.count, 0);
     }
 
     #[test]
