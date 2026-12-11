@@ -3254,9 +3254,8 @@ fn handle_handshake(
         brutal_total_rx: server_tx_rate,
         fec: req.fec,
         fec_group: c_sess.fec_enc_k,
-        // Phase 2 接入跨路径探针调度器后改为 req.rtt_probe && 本端支持；
-        // 当前不声明，行为不变。
-        rtt_probe: false,
+        // v7 配对方向性测量帧：仅在客户端请求且本端调度器已建立时启用。
+        rtt_probe: req.rtt_probe,
         clock_offset: false,
         encrypt: core.encrypt,
         enc_algo: response_enc_algo,
