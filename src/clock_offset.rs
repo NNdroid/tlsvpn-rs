@@ -135,7 +135,7 @@ pub fn patch_clock_offset_send_ts_at(send_buffer: &mut [u8], frame_start: usize,
 
 /// 组合判断：任何探针类控制帧（RTT 或时钟偏移）。
 pub fn is_probe_payload(payload: &[u8]) -> bool {
-    is_clock_offset_frame(payload) || crate::measurement_probe::is_measurement_probe_frame(payload)
+    crate::measurement_probe::is_measurement_probe_frame(payload)
 }
 
 
@@ -161,7 +161,7 @@ mod tests {
         assert_eq!(recv_ts, 0);
         assert_eq!(tx_ts, 0);
         assert!(is_clock_offset_frame(&buf));
-        assert!(is_probe_payload(&buf));
+        assert!(!is_probe_payload(&buf), "v7 must not dispatch the retired clock-offset frame");
 
         let mut reply = Vec::new();
         append_clock_offset_reply_frame(
