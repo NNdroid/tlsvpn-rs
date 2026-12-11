@@ -19,6 +19,7 @@ pub mod buffer;
 pub mod client;
 pub mod client_state;
 pub mod clock_offset;
+pub mod directional_metrics;
 pub mod crypto;
 pub mod fec;
 pub mod frame;
