@@ -16,7 +16,7 @@
 //! 就绪分支随机选择，与 Go select 语义一致。
 
 use crate::clock_offset as co;
-use crate::protocol::{CONTROL_KIND_CLOCK_PROBE, CONTROL_KIND_RTT_PROBE};
+use crate::protocol::{CONTROL_KIND_CLOCK_PROBE, CONTROL_KIND_MEASUREMENT_PROBE};
 use crate::rtt_probe as rp;
 use crate::routing_policy::one_way_rank_encode;
 use crossbeam_channel::{after, bounded, select, Sender};
@@ -174,10 +174,13 @@ struct PendingProbe {
 
 struct RttFrame {
     kind: u8,
+    epoch: u32,
     nonce: u32,
     reply_on: u32,
     send_ts: u64,
+    reply_send_ns: u64,
     recv_at_ns: u64,
+    src_conn: usize,
 }
 
 /// 调度器句柄（Arc 共享）：线程安全入口。
@@ -193,6 +196,7 @@ pub struct RttProbeScheduler {
 
 /// run 线程独占的调度状态。
 struct RttState {
+    epoch: u32,
     pending: HashMap<u32, PendingProbe>,
     decay: HashMap<(u32, u32), u64>,      // decayed-min per (src,dst)，ns
     last_decay: HashMap<(u32, u32), Instant>, // 每 key 独立的慢升计时
@@ -237,6 +241,7 @@ impl RttProbeScheduler {
         };
         // run 线程拥有调度状态；句柄经 Arc 共享。
         let state = RttState {
+            epoch: (rand_u64() as u32).max(1),
             pending: HashMap::with_capacity(16),
             decay: HashMap::with_capacity(32),
             last_decay: HashMap::with_capacity(32),
@@ -277,19 +282,22 @@ impl RttProbeScheduler {
     }
 
     /// 读循环回调（在物理连接读 goroutine 内调用，必须非阻塞）。
-    pub fn on_frame(&self, payload: &[u8], _src_conn: usize) {
-        if !rp::is_rtt_probe_frame(payload) {
+    pub fn on_frame(&self, payload: &[u8], src_conn: usize) {
+        if !crate::measurement_probe::is_measurement_probe_frame(payload) {
             return;
         }
-        let Ok((kind, nonce, reply_on, send_ts)) = rp::parse_rtt_probe_frame(payload) else {
+        let Ok(fr) = crate::measurement_probe::parse_measurement_probe_frame(payload) else {
             return;
         };
         let _ = self.replies_tx.try_send(RttFrame {
-            kind,
-            nonce,
-            reply_on,
-            send_ts,
+            kind: fr.kind,
+            epoch: fr.epoch,
+            nonce: fr.sequence,
+            reply_on: fr.reply_on,
+            send_ts: fr.send_ns,
+            reply_send_ns: fr.reply_send_ns,
             recv_at_ns: crate::rtt_probe::monotonic_ns(),
+            src_conn,
         });
     }
 
@@ -313,7 +321,7 @@ impl RttProbeScheduler {
                 }
                 recv(replies_rx) -> fr => {
                     if let Ok(fr) = fr {
-                        if fr.kind == CONTROL_KIND_RTT_PROBE {
+                        if fr.kind == CONTROL_KIND_MEASUREMENT_PROBE {
                             self.respond(&mut state, fr);
                         } else {
                             self.absorb(&mut state, fr);
@@ -442,7 +450,7 @@ impl RttProbeScheduler {
         );
         self.sweep_pending(state);
         let mut payload = Vec::new();
-        rp::append_rtt_probe_frame(&mut payload, nonce, reply_on as u32);
+        crate::measurement_probe::append_measurement_probe_frame(&mut payload, state.epoch, nonce, reply_on as u32);
         if !b.push_probe(payload) {
             // 通道满：放弃本次探针，移除 pending。
             state.pending.remove(&nonce);
@@ -491,12 +499,15 @@ impl RttProbeScheduler {
             return;
         };
         let mut payload = Vec::new();
-        rp::append_rtt_reply_frame(&mut payload, fr.nonce, fr.send_ts);
+        crate::measurement_probe::append_measurement_reply_frame(&mut payload, fr.epoch, fr.nonce, fr.send_ts);
         let _ = b.push_probe(payload);
     }
 
     /// 收到回包：查 nonce、算 RTT、更新 decayed-min 与 recent-typical、重算 fwd/ret。
     fn absorb(&self, state: &mut RttState, fr: RttFrame) {
+        if fr.epoch != state.epoch {
+            return; // discard replies from an earlier logical session epoch
+        }
         let Some(p) = state.pending.remove(&fr.nonce) else {
             return;
         };
@@ -506,7 +517,7 @@ impl RttProbeScheduler {
             b.note_probe_reply();
         }
         let recv_ns = fr.recv_at_ns;
-        if fr.send_ts == 0 || fr.send_ts > recv_ns {
+        if fr.send_ts == 0 || fr.send_ts > recv_ns || fr.reply_send_ns == 0 {
             return; // 无有效 send_ts 或时钟异常，丢弃
         }
         let mut rtt = recv_ns - fr.send_ts;
