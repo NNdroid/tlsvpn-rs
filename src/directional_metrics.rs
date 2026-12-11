@@ -102,7 +102,7 @@ impl DirectionalSequenceTracker {
             return;
         }
         if let Some(missing_at) = self.missing.remove(&sequence) {
-            if now.duration_since(missing_at) <= DIRECTIONAL_REORDER_DEADLINE {
+            if now.saturating_duration_since(missing_at) <= DIRECTIONAL_REORDER_DEADLINE {
                 self.seen.insert(sequence);
                 self.stats.received += 1;
                 self.stats.reordered += 1;
@@ -137,14 +137,14 @@ impl DirectionalSequenceTracker {
 
     pub fn sweep(&mut self, now: Instant) {
         if self.overflow_missing > 0
-            && self.overflow_at.map(|at| now.duration_since(at) >= DIRECTIONAL_REORDER_DEADLINE).unwrap_or(false)
+            && self.overflow_at.map(|at| now.saturating_duration_since(at) >= DIRECTIONAL_REORDER_DEADLINE).unwrap_or(false)
         {
             self.stats.lost += self.overflow_missing;
             self.overflow_missing = 0;
             self.overflow_at = None;
         }
         let expired: Vec<u32> = self.missing.iter()
-            .filter(|(_, at)| now.duration_since(**at) >= DIRECTIONAL_REORDER_DEADLINE)
+            .filter(|(_, at)| now.saturating_duration_since(**at) >= DIRECTIONAL_REORDER_DEADLINE)
             .map(|(seq, _)| *seq).collect();
         for seq in expired {
             self.missing.remove(&seq);
