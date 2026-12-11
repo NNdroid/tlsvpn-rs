@@ -1,19 +1,20 @@
-//! Protocol-v7 directional measurement probe/reply codec.
+//! Protocol-v7 paired directional measurement probe/reply codec.
 //!
 //! The sender and receiver timestamps belong to their respective local
-//! monotonic clock domains. They must never be subtracted cross-host; only
-//! same-direction interval deltas are used for delay variation.
+//! monotonic clock domains. They are never subtracted cross-host. Interval
+//! deltas yield forward and reverse delay variation without clock-offset sync.
 
 use crate::protocol::{CONTROL_KIND_MEASUREMENT_PROBE, CONTROL_KIND_MEASUREMENT_REPLY};
-pub const MEASUREMENT_PROBE_WIRE_LEN: usize = 30;
 
+pub const MEASUREMENT_PROBE_WIRE_LEN: usize = 38;
 const OFF_KIND: usize = 0;
 const OFF_FLAGS: usize = 1;
 const OFF_EPOCH: usize = 2;
 const OFF_SEQUENCE: usize = 6;
 const OFF_REPLY_ON: usize = 10;
 const OFF_SEND_NS: usize = 14;
-const OFF_REPLY_SEND_NS: usize = 22;
+const OFF_PEER_RECV_NS: usize = 22;
+const OFF_PEER_SEND_NS: usize = 30;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MeasurementProbeFrame {
@@ -22,7 +23,8 @@ pub struct MeasurementProbeFrame {
     pub sequence: u32,
     pub reply_on: u32,
     pub send_ns: u64,
-    pub reply_send_ns: u64,
+    pub peer_recv_ns: u64,
+    pub peer_send_ns: u64,
 }
 
 pub fn append_measurement_probe_frame(dst: &mut Vec<u8>, epoch: u32, sequence: u32, reply_on: u32) {
@@ -39,6 +41,7 @@ pub fn append_measurement_reply_frame(
     epoch: u32,
     sequence: u32,
     send_ns: u64,
+    peer_recv_ns: u64,
 ) {
     let start = dst.len();
     dst.resize(start + MEASUREMENT_PROBE_WIRE_LEN, 0);
@@ -46,6 +49,8 @@ pub fn append_measurement_reply_frame(
     dst[start + OFF_EPOCH..start + OFF_EPOCH + 4].copy_from_slice(&epoch.to_be_bytes());
     dst[start + OFF_SEQUENCE..start + OFF_SEQUENCE + 4].copy_from_slice(&sequence.to_be_bytes());
     dst[start + OFF_SEND_NS..start + OFF_SEND_NS + 8].copy_from_slice(&send_ns.to_be_bytes());
+    dst[start + OFF_PEER_RECV_NS..start + OFF_PEER_RECV_NS + 8]
+        .copy_from_slice(&peer_recv_ns.to_be_bytes());
 }
 
 pub fn parse_measurement_probe_frame(payload: &[u8]) -> Result<MeasurementProbeFrame, &'static str> {
@@ -60,18 +65,24 @@ pub fn parse_measurement_probe_frame(payload: &[u8]) -> Result<MeasurementProbeF
     let sequence = u32::from_be_bytes(payload[OFF_SEQUENCE..OFF_SEQUENCE + 4].try_into().unwrap());
     let reply_on = u32::from_be_bytes(payload[OFF_REPLY_ON..OFF_REPLY_ON + 4].try_into().unwrap());
     let send_ns = u64::from_be_bytes(payload[OFF_SEND_NS..OFF_SEND_NS + 8].try_into().unwrap());
-    let reply_send_ns =
-        u64::from_be_bytes(payload[OFF_REPLY_SEND_NS..OFF_REPLY_SEND_NS + 8].try_into().unwrap());
+    let peer_recv_ns = u64::from_be_bytes(payload[OFF_PEER_RECV_NS..OFF_PEER_RECV_NS + 8].try_into().unwrap());
+    let peer_send_ns = u64::from_be_bytes(payload[OFF_PEER_SEND_NS..OFF_PEER_SEND_NS + 8].try_into().unwrap());
     if epoch == 0 || sequence == 0 || send_ns == 0 {
         return Err("malformed directional measurement frame: zero identity/timestamp");
     }
-    if kind == CONTROL_KIND_MEASUREMENT_PROBE && reply_send_ns != 0 {
-        return Err("malformed directional measurement probe: reply timestamp set");
+    if kind == CONTROL_KIND_MEASUREMENT_PROBE && (peer_recv_ns != 0 || peer_send_ns != 0) {
+        return Err("malformed directional measurement probe: peer timestamps set");
     }
-    if kind == CONTROL_KIND_MEASUREMENT_REPLY && (reply_on != 0 || reply_send_ns == 0) {
-        return Err("malformed directional measurement reply: reply fields");
+    if kind == CONTROL_KIND_MEASUREMENT_REPLY && (reply_on != 0 || peer_recv_ns == 0 || peer_send_ns == 0) {
+        return Err("malformed directional measurement reply: peer timestamps missing");
     }
-    Ok(MeasurementProbeFrame { kind, epoch, sequence, reply_on, send_ns, reply_send_ns })
+    Ok(MeasurementProbeFrame { kind, epoch, sequence, reply_on, send_ns, peer_recv_ns, peer_send_ns })
+}
+
+pub fn is_measurement_probe_frame(payload: &[u8]) -> bool {
+    payload.len() == MEASUREMENT_PROBE_WIRE_LEN
+        && (payload[OFF_KIND] == CONTROL_KIND_MEASUREMENT_PROBE
+            || payload[OFF_KIND] == CONTROL_KIND_MEASUREMENT_REPLY)
 }
 
 pub fn patch_measurement_send_ts_at(send_buffer: &mut [u8], frame_start: usize, now_ns: u64) {
@@ -79,7 +90,7 @@ pub fn patch_measurement_send_ts_at(send_buffer: &mut [u8], frame_start: usize, 
 }
 
 pub fn patch_measurement_reply_ts_at(send_buffer: &mut [u8], frame_start: usize, now_ns: u64) {
-    patch_timestamp(send_buffer, frame_start, OFF_REPLY_SEND_NS, now_ns);
+    patch_timestamp(send_buffer, frame_start, OFF_PEER_SEND_NS, now_ns);
 }
 
 fn patch_timestamp(send_buffer: &mut [u8], frame_start: usize, field_offset: usize, now_ns: u64) {
@@ -100,7 +111,7 @@ mod tests {
         patch_measurement_send_ts_at(&mut probe, 0, 0x1112_1314_1516_1718);
         assert_eq!(
             hex::encode(&probe[10..]),
-            "080001020304050607080000000311121314151617180000000000000000"
+            "0800010203040506070800000003111213141516171800000000000000000000000000000000"
         );
         let parsed = parse_measurement_probe_frame(&probe[10..]).unwrap();
         assert_eq!(parsed.kind, CONTROL_KIND_MEASUREMENT_PROBE);
@@ -110,15 +121,16 @@ mod tests {
         assert_eq!(parsed.send_ns, 0x1112_1314_1516_1718);
 
         let mut reply = vec![0u8; 10];
-        append_measurement_reply_frame(&mut reply, 0x0102_0304, 0x0506_0708, 0x1112_1314_1516_1718);
+        append_measurement_reply_frame(&mut reply, 0x0102_0304, 0x0506_0708, 0x1112_1314_1516_1718, 0x191a_1b1c_1d1e_1f20);
         patch_measurement_reply_ts_at(&mut reply, 0, 0x2122_2324_2526_2728);
         assert_eq!(
             hex::encode(&reply[10..]),
-            "090001020304050607080000000011121314151617182122232425262728"
+            "09000102030405060708000000001112131415161718191a1b1c1d1e1f202122232425262728"
         );
         let parsed = parse_measurement_probe_frame(&reply[10..]).unwrap();
         assert_eq!(parsed.kind, CONTROL_KIND_MEASUREMENT_REPLY);
-        assert_eq!(parsed.reply_send_ns, 0x2122_2324_2526_2728);
+        assert_eq!(parsed.peer_recv_ns, 0x191a_1b1c_1d1e_1f20);
+        assert_eq!(parsed.peer_send_ns, 0x2122_2324_2526_2728);
     }
 
     #[test]
