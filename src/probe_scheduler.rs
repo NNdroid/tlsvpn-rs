@@ -1213,8 +1213,8 @@ mod tests {
     }
 
     #[test]
-    fn estimator_converges_on_consistent_samples() {
-        // 对称往返，θ 恒为 0：t1=1000,t2=6000,t3=6000,t4=11000 → θ=0
+    fn estimator_stabilizes_consistent_composite_observation() {
+        // 正反向时延相等且时钟偏移为零：复合观测为 0（不证明一般路径可校准）。
         let mut est = ClockEstimator::new(Arc::new(ClockPublish {
             theta_ns: AtomicI64::new(0),
             unc_us: AtomicU64::new(0),
@@ -1257,8 +1257,8 @@ mod tests {
     }
 
     #[test]
-    fn estimator_estimates_constant_offset() {
-        // 时钟偏移 θ = +1000ns：F-θ 与 B+θ 不对称。
+    fn estimator_tracks_constant_composite_observation() {
+        // 构造稳定的复合观测 -500ns；该值不能区分时钟偏移与路径不对称。
         let mut est = ClockEstimator::new(Arc::new(ClockPublish {
             theta_ns: AtomicI64::new(0),
             unc_us: AtomicU64::new(0),
@@ -1277,9 +1277,9 @@ mod tests {
         }
         est.refresh();
         assert!(est.publish.converged.load(Ordering::Relaxed));
-        // θ = ((t2-t1) - (t4-t3))/2 = (5000 - 6000)/2 = -500。绝对值 < 5000（容差）。
+        // 复合观测 = ((t2-t1) - (t4-t3))/2 = (5000 - 6000)/2 = -500ns。
         let theta = est.publish.theta_ns.load(Ordering::Relaxed);
-        assert_eq!(theta, -500, "θ 应为 -500ns");
+        assert_eq!(theta, -500, "复合观测应为 -500ns");
     }
 
     #[test]
