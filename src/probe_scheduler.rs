@@ -16,6 +16,7 @@
 //! 就绪分支随机选择，与 Go select 语义一致。
 
 use crate::clock_offset as co;
+use crate::directional_metrics::{DirectionalSequenceTracker, DirectionalVariationTracker};
 use crate::protocol::{CONTROL_KIND_CLOCK_PROBE, CONTROL_KIND_MEASUREMENT_PROBE};
 use crate::rtt_probe as rp;
 use crate::routing_policy::one_way_rank_encode;
@@ -178,7 +179,8 @@ struct RttFrame {
     nonce: u32,
     reply_on: u32,
     send_ts: u64,
-    reply_send_ns: u64,
+    peer_recv_ns: u64,
+    peer_send_ns: u64,
     recv_at_ns: u64,
     src_conn: usize,
 }
@@ -197,6 +199,11 @@ pub struct RttProbeScheduler {
 /// run 线程独占的调度状态。
 struct RttState {
     epoch: u32,
+    inbound_seq: DirectionalSequenceTracker,
+    return_seq: DirectionalSequenceTracker,
+    inbound_variation: HashMap<usize, DirectionalVariationTracker>,
+    forward_variation: HashMap<usize, DirectionalVariationTracker>,
+    reverse_variation: HashMap<usize, DirectionalVariationTracker>,
     pending: HashMap<u32, PendingProbe>,
     decay: HashMap<(u32, u32), u64>,      // decayed-min per (src,dst)，ns
     last_decay: HashMap<(u32, u32), Instant>, // 每 key 独立的慢升计时
@@ -242,6 +249,11 @@ impl RttProbeScheduler {
         // run 线程拥有调度状态；句柄经 Arc 共享。
         let state = RttState {
             epoch: (rand_u64() as u32).max(1),
+            inbound_seq: DirectionalSequenceTracker::default(),
+            return_seq: DirectionalSequenceTracker::default(),
+            inbound_variation: HashMap::with_capacity(8),
+            forward_variation: HashMap::with_capacity(8),
+            reverse_variation: HashMap::with_capacity(8),
             pending: HashMap::with_capacity(16),
             decay: HashMap::with_capacity(32),
             last_decay: HashMap::with_capacity(32),
@@ -295,7 +307,8 @@ impl RttProbeScheduler {
             nonce: fr.sequence,
             reply_on: fr.reply_on,
             send_ts: fr.send_ns,
-            reply_send_ns: fr.reply_send_ns,
+            peer_recv_ns: fr.peer_recv_ns,
+            peer_send_ns: fr.peer_send_ns,
             recv_at_ns: crate::rtt_probe::monotonic_ns(),
             src_conn,
         });
@@ -494,12 +507,19 @@ impl RttProbeScheduler {
     }
 
     /// 收到对端探针请求：按 reply_on 把回包注入目标连接。
-    fn respond(&self, _state: &mut RttState, fr: RttFrame) {
+    fn respond(&self, state: &mut RttState, fr: RttFrame) {
+        let now = Instant::now();
+        state.inbound_seq.observe(fr.epoch, fr.nonce, now);
+        state.inbound_seq.sweep(now);
+        state.inbound_variation.entry(fr.src_conn).or_default()
+            .observe(fr.epoch, fr.nonce, fr.send_ts, fr.recv_at_ns);
         let Some(b) = (self.resolve)(fr.reply_on as usize) else {
             return;
         };
         let mut payload = Vec::new();
-        crate::measurement_probe::append_measurement_reply_frame(&mut payload, fr.epoch, fr.nonce, fr.send_ts);
+        crate::measurement_probe::append_measurement_reply_frame(
+            &mut payload, fr.epoch, fr.nonce, fr.send_ts, fr.recv_at_ns,
+        );
         let _ = b.push_probe(payload);
     }
 
@@ -517,9 +537,16 @@ impl RttProbeScheduler {
             b.note_probe_reply();
         }
         let recv_ns = fr.recv_at_ns;
-        if fr.send_ts == 0 || fr.send_ts > recv_ns || fr.reply_send_ns == 0 {
-            return; // 无有效 send_ts 或时钟异常，丢弃
+        if fr.send_ts == 0 || fr.send_ts > recv_ns || fr.peer_recv_ns == 0 || fr.peer_send_ns == 0 {
+            return; // 无完整配对时间戳，丢弃
         }
+        let now = Instant::now();
+        state.return_seq.observe(fr.epoch, fr.nonce, now);
+        state.return_seq.sweep(now);
+        state.forward_variation.entry(p.src_conn).or_default()
+            .observe(fr.epoch, fr.nonce, fr.send_ts, fr.peer_recv_ns);
+        state.reverse_variation.entry(p.reply_on).or_default()
+            .observe(fr.epoch, fr.nonce, fr.peer_send_ns, recv_ns);
         let mut rtt = recv_ns - fr.send_ts;
         if rtt == 0 {
             rtt = 1; // 同机回环/同纳秒收发：clamp 到 1ns，防止 decay 存 0 与"未测量"哨兵混淆
