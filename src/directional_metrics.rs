@@ -174,7 +174,7 @@ impl DirectionalVariationTracker {
         self.count += 1;
         self.last_ns = variation;
         self.ewma_ns = if self.count == 1 { variation } else {
-            ((i128::from(self.ewma_ns) + i128::from(variation)) / 2) as i64
+            self.ewma_ns / 2 + variation / 2 + (self.ewma_ns % 2 + variation % 2) / 2
         };
         Some(variation)
     }
