@@ -4,8 +4,7 @@
 //! monotonic clock domains. They must never be subtracted cross-host; only
 //! same-direction interval deltas are used for delay variation.
 
-pub const CONTROL_KIND_MEASUREMENT_PROBE: u8 = 0x08;
-pub const CONTROL_KIND_MEASUREMENT_REPLY: u8 = 0x09;
+use crate::protocol::{CONTROL_KIND_MEASUREMENT_PROBE, CONTROL_KIND_MEASUREMENT_REPLY};
 pub const MEASUREMENT_PROBE_WIRE_LEN: usize = 30;
 
 const OFF_KIND: usize = 0;
