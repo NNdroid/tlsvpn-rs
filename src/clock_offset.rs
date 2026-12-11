@@ -184,7 +184,7 @@ mod tests {
         assert_eq!(r, 0x99aa_bbcc_ddee_ff00);
         assert_eq!(tx, 0x1234_5678);
         assert!(is_clock_offset_frame(&reply));
-        assert!(is_probe_payload(&reply));
+        assert!(!is_probe_payload(&reply), "v7 must not dispatch the retired clock-offset reply");
 
         // 严格校验：错误长度拒绝；错误 flags 被 is_* 宽松预检接受（只查 kind），
         // 但 parse 严格拒绝
