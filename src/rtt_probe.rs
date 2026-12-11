@@ -30,8 +30,11 @@ pub fn monotonic_ns() -> u64 {
 }
 
 pub fn monotonic_ns_at(now: Instant) -> u64 {
-    now.duration_since(*RTT_MONOTONIC_EPOCH.get_or_init(Instant::now))
+    let epoch = *RTT_MONOTONIC_EPOCH.get_or_init(|| now);
+    now.checked_duration_since(epoch)
+        .unwrap_or_default()
         .as_nanos()
+        .max(1)
         .min(u64::MAX as u128) as u64
 }
 
