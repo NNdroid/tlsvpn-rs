@@ -258,6 +258,41 @@ mod tests {
     }
 
     #[test]
+    fn shared_one_way_measurement_golden_vectors_match_go() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/one_way_delay_vectors.json")).unwrap();
+        for vector in fixture["vectors"].as_array().unwrap() {
+            let name = vector["name"].as_str().unwrap();
+            match name {
+                "four_timestamp_asymmetry_is_not_clock_offset" => {
+                    let forward = vector["t2_minus_t1_ns"].as_i64().unwrap();
+                    let reverse = vector["t4_minus_t3_ns"].as_i64().unwrap();
+                    let expected = vector["computed_theta_like_ns"].as_i64().unwrap();
+                    assert_eq!((forward - reverse) / 2, expected);
+                }
+                "constant_offset_cancels_in_delay_variation" | "delay_improvement" => {
+                    let send = vector["send_delta_ns"].as_u64().unwrap();
+                    let recv = vector["receive_delta_ns"].as_u64().unwrap();
+                    let expected = vector["delay_variation_ns"].as_i64().unwrap();
+                    assert_eq!(delay_variation_ns(0, send, 0, recv), Some(expected));
+                }
+                "directional_loss" | "duplicates_do_not_inflate_received" => {
+                    let received = vector["unique_received"].as_u64().unwrap();
+                    let lost = vector["lost_after_reorder_deadline"].as_u64().unwrap();
+                    let expected = vector["loss_ratio"].as_f64().unwrap();
+                    assert!((directional_loss_ratio(received, lost).unwrap() - expected).abs() < 1e-12);
+                }
+                "nearest_rank_p95" => {
+                    let samples: Vec<u64> = vector["sorted_samples"].as_array().unwrap()
+                        .iter().map(|v| v.as_u64().unwrap()).collect();
+                    assert_eq!(nearest_rank_percentile(&samples, 95), vector["p95"].as_u64());
+                }
+                other => panic!("unhandled shared vector {other}"),
+            }
+        }
+    }
+
+    #[test]
     fn percentile_uses_nearest_rank() {
         let values = [20, 1, 19, 2, 18, 3, 17, 4, 16, 5, 15, 6, 14, 7, 13, 8, 12, 9, 11, 10];
         assert_eq!(nearest_rank_percentile(&values, 95), Some(19));
