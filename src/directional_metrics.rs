@@ -109,12 +109,15 @@ impl DirectionalSequenceTracker {
             } else {
                 self.stats.lost += 1;
                 self.stats.late += 1;
+                self.seen.insert(sequence);
             }
             self.prune();
             return;
         }
         if sequence <= self.highest {
             self.stats.late += 1;
+            self.seen.insert(sequence);
+            self.prune();
             return;
         }
         let gap = sequence - self.highest - 1;
