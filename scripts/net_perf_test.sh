@@ -348,7 +348,7 @@ persist_perf_failure() {
   mkdir -p "$PERF_DIAG_DIR"
   local prefix="${PERF_CASE_NAME:-netperf}-${direction}" file
   for file in "$SRV_DIR"/{client,server}-*-"$direction"-*.txt \
-              "$SRV_DIR"/{client,server}-underlay-"$direction".pcap \
+              "$SRV_DIR"/{client,server}-underlay-"$direction".pcap* \
               "$SRV_DIR"/metrics-"$direction".json \
               "$SRV_DIR"/ping-load-"$direction".log; do
     [[ -f "$file" ]] || continue
@@ -588,15 +588,12 @@ PY
   fi
   capture_transport_state "$direction" before
   if [[ "${PERF_DIAG_CAPTURE:-0}" == 1 && "$PERF_CONNS" -gt 1 && -n "${PERF_DIAG_DIR:-}" && -n "$HAVE_TCPDUMP" ]]; then
-    local capture_ns
-    for capture_ns in "$NS_CLI" "$NS_SRV"; do
-      local capture_role="client"
-      [[ "$capture_ns" == "$NS_SRV" ]] && capture_role="server"
-      ip netns exec "$capture_ns" tcpdump -i underlay0 -s 128 -nn -U \\
-        -w "$SRV_DIR/${capture_role}-underlay-$direction.pcap" "tcp port $PORT" \\
-        >/dev/null 2>&1 &
-      transport_capture_pids+=("$!")
-    done
+    # Capture only the scheduler endpoint to avoid doubling packet-socket load.
+    # A two-file ring bounds disk I/O while retaining the tail of the failure window.
+    ip netns exec "$scheduler_ns" tcpdump -i underlay0 -s 128 -nn -U -C 32 -W 2 \
+      -w "$SRV_DIR/${scheduler_role}-underlay-$direction.pcap" "tcp port $PORT" \
+      >/dev/null 2>&1 &
+    transport_capture_pids+=("$!")
     sleep 0.1
   fi
   json=$(ip netns exec "$NS_CLI" iperf3 -c "$GW_V4" -p "$((PORT + 1))" -t "$IPERF_SECONDS" -J $extra 2>/dev/null) || {
