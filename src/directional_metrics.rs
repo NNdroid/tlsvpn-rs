@@ -232,8 +232,9 @@ mod tests {
         tracker.sweep(now + DIRECTIONAL_REORDER_DEADLINE + Duration::from_millis(300));
         assert_eq!(tracker.snapshot().lost, 1);
         tracker.observe(7, 4, now + Duration::from_secs(3));
+        tracker.observe(7, 4, now + Duration::from_millis(3100));
         let s = tracker.snapshot();
-        assert_eq!((s.lost, s.late), (1, 1));
+        assert_eq!((s.lost, s.late, s.duplicates), (1, 1, 2));
         assert!(directional_loss_ratio(s.received, s.lost).unwrap() > 0.0);
     }
 
