@@ -65,6 +65,7 @@ fn real_tap_exercises_adaptive_multipath_and_enforces_utilization() {
         "PERF_CASE_NAME=",
         "tee -a \"$log\"",
         "attempt=$attempt",
+        "attempt_log=",
     ] {
         assert!(candidates.contains(marker), "candidate diagnostics missing {marker:?}");
     }
