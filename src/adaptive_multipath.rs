@@ -167,6 +167,32 @@ pub struct SchedulerBackendState {
     // 选路层用 fwd_rank_us/ret_rank_us（有符号原始相对量），二者绝不混用。
     pub fwd_one_way_us: AtomicU64,
     pub ret_one_way_us: AtomicU64,
+    // Protocol-v7 signed delay variation (ns), separated by measurement leg.
+    pub tx_delay_variation_ns: AtomicI64,
+    pub tx_delay_variation_ewma_ns: AtomicI64,
+    pub tx_delay_variation_samples: AtomicU64,
+    pub rx_probe_delay_variation_ns: AtomicI64,
+    pub rx_probe_delay_variation_ewma_ns: AtomicI64,
+    pub rx_probe_delay_variation_samples: AtomicU64,
+    pub rx_reply_delay_variation_ns: AtomicI64,
+    pub rx_reply_delay_variation_ewma_ns: AtomicI64,
+    pub rx_reply_delay_variation_samples: AtomicU64,
+    // Session-global sequence counters are copied into each connection snapshot;
+    // loss must not be estimated independently per physical path.
+    pub peer_probe_loss_ppm: AtomicU64,
+    pub peer_probe_received: AtomicU64,
+    pub peer_probe_lost: AtomicU64,
+    pub peer_probe_duplicates: AtomicU64,
+    pub peer_probe_reordered: AtomicU64,
+    pub peer_probe_late: AtomicU64,
+    pub peer_probe_pending: AtomicU64,
+    pub reply_probe_loss_ppm: AtomicU64,
+    pub reply_probe_received: AtomicU64,
+    pub reply_probe_lost: AtomicU64,
+    pub reply_probe_duplicates: AtomicU64,
+    pub reply_probe_reordered: AtomicU64,
+    pub reply_probe_late: AtomicU64,
+    pub reply_probe_pending: AtomicU64,
     // 最近一次探针重算的 Unix 毫秒时刻（对齐 Go probeUpdatedAt；0=未收敛）。
     pub probe_updated_at: AtomicU64,
     // 双向时钟偏移 θ（ns，客户端视角相对服务端）+ 不确定度 U（µs）+ 是否可信。
@@ -246,6 +272,29 @@ impl Default for SchedulerBackendState {
             ret_rank_us: AtomicU64::new(0),
             fwd_one_way_us: AtomicU64::new(0),
             ret_one_way_us: AtomicU64::new(0),
+            tx_delay_variation_ns: AtomicI64::new(0),
+            tx_delay_variation_ewma_ns: AtomicI64::new(0),
+            tx_delay_variation_samples: AtomicU64::new(0),
+            rx_probe_delay_variation_ns: AtomicI64::new(0),
+            rx_probe_delay_variation_ewma_ns: AtomicI64::new(0),
+            rx_probe_delay_variation_samples: AtomicU64::new(0),
+            rx_reply_delay_variation_ns: AtomicI64::new(0),
+            rx_reply_delay_variation_ewma_ns: AtomicI64::new(0),
+            rx_reply_delay_variation_samples: AtomicU64::new(0),
+            peer_probe_loss_ppm: AtomicU64::new(0),
+            peer_probe_received: AtomicU64::new(0),
+            peer_probe_lost: AtomicU64::new(0),
+            peer_probe_duplicates: AtomicU64::new(0),
+            peer_probe_reordered: AtomicU64::new(0),
+            peer_probe_late: AtomicU64::new(0),
+            peer_probe_pending: AtomicU64::new(0),
+            reply_probe_loss_ppm: AtomicU64::new(0),
+            reply_probe_received: AtomicU64::new(0),
+            reply_probe_lost: AtomicU64::new(0),
+            reply_probe_duplicates: AtomicU64::new(0),
+            reply_probe_reordered: AtomicU64::new(0),
+            reply_probe_late: AtomicU64::new(0),
+            reply_probe_pending: AtomicU64::new(0),
             probe_updated_at: AtomicU64::new(0),
             clock_offset_ns: AtomicI64::new(0),
             clock_offset_unc_us: AtomicU64::new(0),
@@ -499,6 +548,29 @@ impl SchedulerBackendState {
             stalled: self.is_stalled(),
             fwd_oneway_us: self.fwd_one_way_us.load(Ordering::Relaxed),
             ret_oneway_us: self.ret_one_way_us.load(Ordering::Relaxed),
+            tx_delay_variation_ns: self.tx_delay_variation_ns.load(Ordering::Relaxed),
+            tx_delay_variation_ewma_ns: self.tx_delay_variation_ewma_ns.load(Ordering::Relaxed),
+            tx_delay_variation_samples: self.tx_delay_variation_samples.load(Ordering::Relaxed),
+            rx_probe_delay_variation_ns: self.rx_probe_delay_variation_ns.load(Ordering::Relaxed),
+            rx_probe_delay_variation_ewma_ns: self.rx_probe_delay_variation_ewma_ns.load(Ordering::Relaxed),
+            rx_probe_delay_variation_samples: self.rx_probe_delay_variation_samples.load(Ordering::Relaxed),
+            rx_reply_delay_variation_ns: self.rx_reply_delay_variation_ns.load(Ordering::Relaxed),
+            rx_reply_delay_variation_ewma_ns: self.rx_reply_delay_variation_ewma_ns.load(Ordering::Relaxed),
+            rx_reply_delay_variation_samples: self.rx_reply_delay_variation_samples.load(Ordering::Relaxed),
+            peer_probe_loss_ppm: self.peer_probe_loss_ppm.load(Ordering::Relaxed),
+            peer_probe_received: self.peer_probe_received.load(Ordering::Relaxed),
+            peer_probe_lost: self.peer_probe_lost.load(Ordering::Relaxed),
+            peer_probe_duplicates: self.peer_probe_duplicates.load(Ordering::Relaxed),
+            peer_probe_reordered: self.peer_probe_reordered.load(Ordering::Relaxed),
+            peer_probe_late: self.peer_probe_late.load(Ordering::Relaxed),
+            peer_probe_pending: self.peer_probe_pending.load(Ordering::Relaxed),
+            reply_probe_loss_ppm: self.reply_probe_loss_ppm.load(Ordering::Relaxed),
+            reply_probe_received: self.reply_probe_received.load(Ordering::Relaxed),
+            reply_probe_lost: self.reply_probe_lost.load(Ordering::Relaxed),
+            reply_probe_duplicates: self.reply_probe_duplicates.load(Ordering::Relaxed),
+            reply_probe_reordered: self.reply_probe_reordered.load(Ordering::Relaxed),
+            reply_probe_late: self.reply_probe_late.load(Ordering::Relaxed),
+            reply_probe_pending: self.reply_probe_pending.load(Ordering::Relaxed),
             min_rtt_us: if unknown { 0 } else { min_rtt as u64 },
             eff_rtt_us: self.eff_rtt_us.load(Ordering::Relaxed) as u64,
             probe_timeout_streak: self.probe_timeout_streak.load(Ordering::Relaxed),
@@ -543,6 +615,52 @@ pub struct SchedulerSnapshot {
     pub fwd_oneway_us: u64,
     #[serde(skip_serializing_if = "is_zero")]
     pub ret_oneway_us: u64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub tx_delay_variation_ns: i64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub tx_delay_variation_ewma_ns: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub tx_delay_variation_samples: u64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub rx_probe_delay_variation_ns: i64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub rx_probe_delay_variation_ewma_ns: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rx_probe_delay_variation_samples: u64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub rx_reply_delay_variation_ns: i64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub rx_reply_delay_variation_ewma_ns: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rx_reply_delay_variation_samples: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub peer_probe_loss_ppm: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub peer_probe_received: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub peer_probe_lost: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub peer_probe_duplicates: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub peer_probe_reordered: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub peer_probe_late: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub peer_probe_pending: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub reply_probe_loss_ppm: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub reply_probe_received: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub reply_probe_lost: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub reply_probe_duplicates: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub reply_probe_reordered: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub reply_probe_late: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub reply_probe_pending: u64,
     #[serde(skip_serializing_if = "is_zero")]
     pub min_rtt_us: u64,
     /// 有效内核 RTT（decayed-min 地板）；0=未建立（回退 min_rtt/SRTT）。与
