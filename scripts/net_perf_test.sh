@@ -647,8 +647,8 @@ PY
     wait "$pinger" || true
     latency_output=$(python3 "$(dirname "$PERF_METRICS_SCRIPT")/latency_metrics.py" \
       "$SRV_DIR/ping-load-$direction.log" "$direction") || { fail 'load latency sample invalid'; return 1; }
-    printf '%s\\n' "$latency_output"
-    if printf '%s\\n' "$latency_output" | python3 -c 'import json,sys; line=next((x for x in sys.stdin if x.startswith("LOAD_LATENCY ")), ""); d=json.loads(line.split(" ",1)[1]) if line else {}; sys.exit(0 if d.get("loss_pct",0)>0 or d.get("p95_ms",0)>=250 else 1)'; then
+    printf '%s\n' "$latency_output"
+    if printf '%s\n' "$latency_output" | python3 -c 'import json,sys; line=next((x for x in sys.stdin if x.startswith("LOAD_LATENCY ")), ""); d=json.loads(line.split(" ",1)[1]) if line else {}; sys.exit(0 if d.get("loss_pct",0)>0 or d.get("p95_ms",0)>=250 else 1)'; then
       persist_perf_failure "$direction" "$scheduler_samples"
     fi
   fi
