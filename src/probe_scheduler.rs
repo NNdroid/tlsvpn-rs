@@ -1305,6 +1305,7 @@ mod tests {
     #[test]
     fn update_recent_ewma_and_mad_semantics() {
         let mut state = RttState {
+            epoch: 1,
             pending: HashMap::new(),
             decay: HashMap::new(),
             last_decay: HashMap::new(),
