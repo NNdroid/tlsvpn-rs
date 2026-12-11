@@ -13,7 +13,7 @@ fn real_tap_exercises_adaptive_multipath_and_enforces_utilization() {
     let script = fs::read_to_string("scripts/net_perf_test.sh").expect("read net_perf_test.sh");
     for marker in [
         r#"PERF_CONNS="${PERF_CONNS:-4}""#,
-        r#""conns": $PERF_CONNS"#,
+        r#"\"conns\": $PERF_CONNS"#,
         "/api/stats",
         "assigned_bytes",
         r#".get("active""#,
@@ -43,7 +43,7 @@ fn real_tap_exercises_adaptive_multipath_and_enforces_utilization() {
         "if len(participating) > 1:",
         "worst > 0.96",
         "'arp or icmp or icmp6'",
-        r#"tcpdump -i "$dev""#,
+        r#"tcpdump -i \"$dev\""#,
         "{client,server}-{tap,underlay}.log",
     ] {
         assert!(
