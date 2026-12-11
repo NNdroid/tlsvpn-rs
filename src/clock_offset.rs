@@ -135,7 +135,7 @@ pub fn patch_clock_offset_send_ts_at(send_buffer: &mut [u8], frame_start: usize,
 
 /// 组合判断：任何探针类控制帧（RTT 或时钟偏移）。
 pub fn is_probe_payload(payload: &[u8]) -> bool {
-    is_rtt_probe_frame(payload) || is_clock_offset_frame(payload)
+    is_rtt_probe_frame(payload) || is_clock_offset_frame(payload) || crate::measurement_probe::is_measurement_probe_frame(payload)
 }
 
 use crate::rtt_probe::is_rtt_probe_frame;
