@@ -26,9 +26,11 @@ use std::time::Instant;
 static RTT_MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 pub fn monotonic_ns() -> u64 {
-    RTT_MONOTONIC_EPOCH
-        .get_or_init(Instant::now)
-        .elapsed()
+    monotonic_ns_at(Instant::now())
+}
+
+pub fn monotonic_ns_at(now: Instant) -> u64 {
+    now.duration_since(*RTT_MONOTONIC_EPOCH.get_or_init(Instant::now))
         .as_nanos()
         .min(u64::MAX as u128) as u64
 }
