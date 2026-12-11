@@ -45,10 +45,27 @@ fn real_tap_exercises_adaptive_multipath_and_enforces_utilization() {
         "'arp or icmp or icmp6'",
         r#"tcpdump -i "$dev""#,
         "{client,server}-{tap,underlay}.log",
+        "capture_transport_state",
+        "persist_perf_failure",
+        "ss -tinm",
+        "tc -s qdisc show dev underlay0",
+        "cat /proc/net/snmp",
+        "tcpdump -i underlay0 -s 128 -nn -U",
+        "PERF_DIAG_DIR",
     ] {
         assert!(
             script.contains(marker),
             "net-perf adaptive gate missing {marker:?}"
         );
+    }
+    let candidates = fs::read_to_string("scripts/dataplane_candidates.sh")
+        .expect("read dataplane_candidates.sh");
+    for marker in [
+        "PERF_DIAG_CAPTURE=1",
+        "PERF_CASE_NAME=",
+        "tee -a \"$log\"",
+        "attempt=$attempt",
+    ] {
+        assert!(candidates.contains(marker), "candidate diagnostics missing {marker:?}");
     }
 }
