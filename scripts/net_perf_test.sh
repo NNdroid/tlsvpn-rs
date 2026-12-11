@@ -324,6 +324,40 @@ traceroute_check() {
   fi
 }
 
+
+# Capture per-socket TCP state and qdisc/kernel counters around a multipath
+# transfer. These snapshots are retained only when the sample fails.
+capture_transport_state() {
+  local direction="$1" phase="$2"
+  local role ns tap
+  for role in client server; do
+    if [[ "$role" == client ]]; then ns="$NS_CLI"; tap="$TAP_CLI"; else ns="$NS_SRV"; tap="$TAP_SRV"; fi
+    ip netns exec "$ns" ss -tinm >"$SRV_DIR/${role}-ss-${direction}-${phase}.txt" 2>&1 || true
+    ip netns exec "$ns" tc -s qdisc show dev underlay0 >"$SRV_DIR/${role}-underlay-qdisc-${direction}-${phase}.txt" 2>&1 || true
+    ip netns exec "$ns" tc -s qdisc show dev "$tap" >"$SRV_DIR/${role}-tap-qdisc-${direction}-${phase}.txt" 2>&1 || true
+    ip netns exec "$ns" ip -s link show dev underlay0 >"$SRV_DIR/${role}-underlay-link-${direction}-${phase}.txt" 2>&1 || true
+    ip netns exec "$ns" ip -s link show dev "$tap" >"$SRV_DIR/${role}-tap-link-${direction}-${phase}.txt" 2>&1 || true
+    ip netns exec "$ns" cat /proc/net/snmp >"$SRV_DIR/${role}-snmp-${direction}-${phase}.txt" 2>&1 || true
+    ip netns exec "$ns" cat /proc/net/netstat >"$SRV_DIR/${role}-netstat-${direction}-${phase}.txt" 2>&1 || true
+  done
+}
+
+persist_perf_failure() {
+  local direction="$1" scheduler_samples="$2"
+  [[ -n "${PERF_DIAG_DIR:-}" ]] || return 0
+  mkdir -p "$PERF_DIAG_DIR"
+  local prefix="${PERF_CASE_NAME:-netperf}-${direction}" file
+  for file in "$SRV_DIR"/{client,server}-*-"$direction"-*.txt \
+              "$SRV_DIR"/{client,server}-underlay-"$direction".pcap* \
+              "$SRV_DIR"/*-underlay-"$direction"-tcpdump.log \
+              "$SRV_DIR"/metrics-"$direction".json \
+              "$SRV_DIR"/ping-load-"$direction".log; do
+    [[ -f "$file" ]] || continue
+    cp "$file" "$PERF_DIAG_DIR/$prefix-$(basename "$file")" 2>/dev/null || true
+  done
+  [[ ! -s "$scheduler_samples" ]] || cp "$scheduler_samples" "$PERF_DIAG_DIR/$prefix-scheduler.jsonl"
+}
+
 # ---------------------------------------------------------------------------
 # Adaptive multipath diagnostics. Upload is scheduled by the client; download
 # by the server. The scheduler widens/narrows the active path set with demand
@@ -463,13 +497,14 @@ PY
 # ---------------------------------------------------------------------------
 iperf_one_way() {
   local label="$1" extra="${2:-}" direction="${3:-upload}"
-  local json mbps
+  local json mbps latency_output
   local metrics_file="$SRV_DIR/metrics-$direction.json"
   local metrics_args=("$srv_tunnel_pid" "$cli_tunnel_pid" "$NS_SRV" "$NS_CLI" "$TAP_SRV" "$TAP_CLI")
   local profiler_srv=""
   local profiler_cli=""
   local perf_tool=""
   local pinger=""
+  local transport_capture_pids=() capture_pid
   if [[ "${PERF_LATENCY:-0}" == 1 ]]; then
     ip netns exec "$NS_CLI" ping -n -i 0.05 -c "$((IPERF_SECONDS * 20))" -w "$((IPERF_SECONDS + 2))" "$GW_V4" \
       > "$SRV_DIR/ping-load-$direction.log" 2>&1 &
@@ -552,12 +587,32 @@ PY
     scheduler_sampler=$!
     PIDS+=("$scheduler_sampler")
   fi
+  capture_transport_state "$direction" before
+  if [[ "${PERF_DIAG_CAPTURE:-0}" == 1 && "$PERF_CONNS" -gt 1 && -n "${PERF_DIAG_DIR:-}" && -n "$HAVE_TCPDUMP" ]]; then
+    # Capture only the scheduler endpoint to avoid doubling packet-socket load.
+    # A two-file ring bounds disk I/O while retaining the tail of the failure window.
+    local capture_log="$SRV_DIR/${scheduler_role}-underlay-$direction-tcpdump.log"
+    ip netns exec "$scheduler_ns" tcpdump -i underlay0 -s 128 -nn -U -C 32 -W 2 \
+      -w "$SRV_DIR/${scheduler_role}-underlay-$direction.pcap" "tcp port $PORT" \
+      >"$capture_log" 2>&1 &
+    capture_pid=$!
+    transport_capture_pids+=("$capture_pid")
+    sleep 0.1
+    if ! kill -0 "$capture_pid" 2>/dev/null; then
+      wait "$capture_pid" 2>/dev/null || true
+      transport_capture_pids=()
+      log "underlay tcpdump exited during startup; see $(basename "$capture_log")"
+    fi
+  fi
   json=$(ip netns exec "$NS_CLI" iperf3 -c "$GW_V4" -p "$((PORT + 1))" -t "$IPERF_SECONDS" -J $extra 2>/dev/null) || {
     if [[ -n "$scheduler_sampler" ]]; then
       kill "$scheduler_sampler" 2>/dev/null || true
       wait "$scheduler_sampler" 2>/dev/null || true
       PIDS=("${PIDS[@]:0:${#PIDS[@]}-1}")
     fi
+    for capture_pid in "${transport_capture_pids[@]}"; do kill "$capture_pid" 2>/dev/null || true; wait "$capture_pid" 2>/dev/null || true; done
+    capture_transport_state "$direction" after
+    persist_perf_failure "$direction" "$scheduler_samples"
     fail "iperf3 $label: transfer failed"; return 1;
   }
   if [[ -n "$scheduler_sampler" ]]; then
@@ -565,7 +620,10 @@ PY
     wait "$scheduler_sampler" 2>/dev/null || true
     PIDS=("${PIDS[@]:0:${#PIDS[@]}-1}")
   fi
+  for capture_pid in "${transport_capture_pids[@]}"; do kill "$capture_pid" 2>/dev/null || true; wait "$capture_pid" 2>/dev/null || true; done
+  capture_transport_state "$direction" after
   python3 "$PERF_METRICS_SCRIPT" finish "$metrics_file" "$direction" "${metrics_args[@]}" || {
+    persist_perf_failure "$direction" "$scheduler_samples"
     fail "could not sample VPN CPU/TAP counters after $direction"; return 1;
   }
   if [[ -n "$profiler_srv" || -n "$profiler_cli" ]]; then
@@ -595,8 +653,12 @@ PY
   fi
   if [[ -n "$pinger" ]]; then
     wait "$pinger" || true
-    python3 "$(dirname "$PERF_METRICS_SCRIPT")/latency_metrics.py" \
-      "$SRV_DIR/ping-load-$direction.log" "$direction" || { fail 'load latency sample invalid'; return 1; }
+    latency_output=$(python3 "$(dirname "$PERF_METRICS_SCRIPT")/latency_metrics.py" \
+      "$SRV_DIR/ping-load-$direction.log" "$direction") || { fail 'load latency sample invalid'; return 1; }
+    printf '%s\n' "$latency_output"
+    if printf '%s\n' "$latency_output" | python3 -c 'import json,sys; line=next((x for x in sys.stdin if x.startswith("LOAD_LATENCY ")), ""); d=json.loads(line.split(" ",1)[1]) if line else {}; sys.exit(0 if d.get("loss_pct",0)>0 or d.get("p95_ms",0)>=250 else 1)'; then
+      persist_perf_failure "$direction" "$scheduler_samples"
+    fi
   fi
   # iperf3 -J 的 end.sum_received / end.sum_sent 位于 JSON 尾部；
   # 最后一个 bits_per_second 就是最终汇总速率。用 grep+awk 解析，避免
@@ -620,6 +682,7 @@ PY
   if "$HAVE_AWK" -v a="$mbps" -v b="$IPERF_MIN_MBPS" 'BEGIN { exit !(a + 0 >= b + 0) }'; then
     ok "iperf3 $label: ${mbps} Mbps (>= ${IPERF_MIN_MBPS})"
   else
+    persist_perf_failure "$direction" "$scheduler_samples"
     fail "iperf3 $label: ${mbps} Mbps < ${IPERF_MIN_MBPS} threshold"
     log "iperf3 $label end-summary diagnostics:"
     printf "%s\n" "$json" |
@@ -627,6 +690,7 @@ PY
       sed 's/^/[netperf]     /' || true
   fi
   if ! scheduler_diag "$direction" "$scheduler_samples"; then
+    persist_perf_failure "$direction" "$scheduler_samples"
     fail "adaptive scheduler utilization gate failed ($direction, conns=$PERF_CONNS)"
     return 1
   fi
