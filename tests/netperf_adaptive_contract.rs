@@ -52,6 +52,9 @@ fn real_tap_exercises_adaptive_multipath_and_enforces_utilization() {
         "cat /proc/net/snmp",
         "tcpdump -i underlay0 -s 128 -nn -U",
         "PERF_DIAG_DIR",
+        "loss_pct",
+        "p95_ms",
+        "persist_perf_failure \"$direction\" \"$scheduler_samples\"",
     ] {
         assert!(
             script.contains(marker),
