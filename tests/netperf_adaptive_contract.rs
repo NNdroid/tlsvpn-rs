@@ -23,7 +23,7 @@ fn real_tap_exercises_adaptive_multipath_and_enforces_utilization() {
         "samples_file",
         "scheduler load-sample",
         r#""sampled_at""#,
-        r#""active_windows""#,
+        "active_windows = {}",
         r#""longest_active_s""#,
         r#""assigned_in_longest_active""#,
         "time.sleep(0.05)",
