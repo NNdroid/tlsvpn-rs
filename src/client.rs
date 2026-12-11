@@ -2292,7 +2292,7 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
                             // 投递给调度器（非阻塞 on_frame），否则丢弃（防御性，
                             // 绝不因探针断连）。
                             if seq == 0 && crate::clock_offset::is_probe_payload(&data) {
-                                if crate::rtt_probe::is_rtt_probe_frame(&data) {
+                                if crate::measurement_probe::is_measurement_probe_frame(&data) {
                                     if let Some(r) = cl.rtt_probe.lock().as_ref() {
                                         r.on_frame(&data, conn_index);
                                     }
