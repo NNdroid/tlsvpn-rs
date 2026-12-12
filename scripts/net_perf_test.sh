@@ -271,7 +271,15 @@ ping_check() {
   fi
   warmup_attempt=$(printf '%s\n' "$warmup" | python3 -c '
 import re, sys
-seqs = [int(value) for value in re.findall(r"icmp_seq=(\d+)", sys.stdin.read())]
+seqs = []
+for line in sys.stdin.read().splitlines():
+    # Local errors such as Destination Host Unreachable also contain
+    # icmp_seq=N; only a received Echo Reply proves the gateway answered.
+    if not re.search(r"\bbytes from\b", line):
+        continue
+    match = re.search(r"icmp_seq=(\d+)", line)
+    if match:
+        seqs.append(int(match.group(1)))
 best = streak = 0
 previous = None
 for sequence in seqs:
@@ -281,7 +289,7 @@ for sequence in seqs:
 print(best)
 ')
   if [[ "$warmup_attempt" -lt 5 ]]; then
-    log "ping $label neighbor/scheduler warm-up did not receive five consecutive replies among 30 probes:"
+    log "ping $label warm-up did not receive five consecutive ICMP Echo Replies among 30 probes:"
     echo "$warmup" | sed 's/^/[netperf]     /'
     fail "ping $label ($target): gateway path did not stabilize during warm-up"
     return
@@ -296,7 +304,7 @@ print(best)
   if [[ "${loss:-100}" == "0" || "${loss:-100}" == "0.0" ]]; then
     ok "ping $label ($target): 0% loss, avg ${avg:-?} ms (five consecutive warm-up replies)"
   else
-    log "ping $label measured output (neighbor resolved after ${warmup_attempt} consecutive replies):"
+    log "ping $label measured output (warm-up observed ${warmup_attempt} consecutive Echo Replies):"
     echo "$out" | sed 's/^/[netperf]     /'
     fail "ping $label ($target): loss ${loss:-?}%"
   fi
