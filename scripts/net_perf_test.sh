@@ -485,6 +485,7 @@ PY
 iperf_one_way() {
   local label="$1" extra="${2:-}" direction="${3:-upload}"
   local json mbps
+  local iperf_err="$SRV_DIR/iperf-$direction.stderr"
   local metrics_file="$SRV_DIR/metrics-$direction.json"
   local metrics_args=("$srv_tunnel_pid" "$cli_tunnel_pid" "$NS_SRV" "$NS_CLI" "$TAP_SRV" "$TAP_CLI")
   local profiler_srv=""
@@ -573,7 +574,9 @@ PY
     scheduler_sampler=$!
     PIDS+=("$scheduler_sampler")
   fi
-  json=$(ip netns exec "$NS_CLI" iperf3 -c "$GW_V4" -p "$((PORT + 1))" -t "$IPERF_SECONDS" -J $extra 2>/dev/null) || {
+  json=$(ip netns exec "$NS_CLI" iperf3 -c "$GW_V4" -p "$((PORT + 1))" -t "$IPERF_SECONDS" -J $extra 2>"$iperf_err") || {
+    log "iperf3 $label stderr:"
+    sed 's/^/[netperf]     /' "$iperf_err" | tail -30 || true
     if [[ -n "$scheduler_sampler" ]]; then
       kill "$scheduler_sampler" 2>/dev/null || true
       wait "$scheduler_sampler" 2>/dev/null || true
