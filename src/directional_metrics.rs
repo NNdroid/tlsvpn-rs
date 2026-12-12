@@ -297,6 +297,23 @@ mod tests {
     }
 
     #[test]
+    fn oversized_gap_late_arrival_does_not_remain_lost() {
+        let mut tracker = DirectionalSequenceTracker::default();
+        let now = Instant::now();
+        tracker.observe(3, 1, now);
+        tracker.observe(3, 5000, now);
+
+        tracker.observe(3, 2, now + Duration::from_millis(100));
+        let snapshot = tracker.snapshot();
+        assert_eq!((snapshot.received, snapshot.reordered, snapshot.pending, snapshot.lost), (2, 1, 4997, 0));
+        tracker.observe(3, 2, now + Duration::from_millis(110));
+        assert_eq!(tracker.snapshot().duplicates, 1);
+
+        tracker.sweep(now + Duration::from_secs(3));
+        assert_eq!((tracker.snapshot().lost, tracker.snapshot().pending), (4997, 0));
+    }
+
+    #[test]
     fn variation_tracker_ignores_reordered_samples_and_resets_epoch() {
         let mut tracker = DirectionalVariationTracker::default();
         assert_eq!(tracker.observe(1, 1, 100, 200), None);
