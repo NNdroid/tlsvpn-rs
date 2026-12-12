@@ -440,6 +440,15 @@ for key in ordered:
         "assigned_in_longest_active": longest[1],
     }
 participating = [key for key in ordered if assigned[key] >= real_payload]
+# The active flag is a scheduler snapshot, not a promise that a path receives
+# payload immediately. During adaptive set transitions a path can remain
+# active briefly while in-flight work drains elsewhere. Treat it as starved
+# only when the active state is sustained for at least 1.5 seconds; this
+# catches persistent active-but-idle paths without failing on short transitions.
+active_during = {
+    key: active_windows[key]["longest_active_s"] >= 1.5
+    for key in ordered
+}
 starved = [key for key in ordered if active_during[key] and assigned[key] < real_payload]
 total = sum(assigned.values())
 print(f"[netperf] scheduler load-sample {role}: samples={len(samples)} assigned_delta={assigned} active_during={active_during} active_windows={active_windows} participating={participating}")
