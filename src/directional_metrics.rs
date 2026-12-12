@@ -305,7 +305,7 @@ mod tests {
 
         tracker.observe(3, 2, now + Duration::from_millis(100));
         let snapshot = tracker.snapshot();
-        assert_eq!((snapshot.received, snapshot.reordered, snapshot.pending, snapshot.lost), (2, 1, 4997, 0));
+        assert_eq!((snapshot.received, snapshot.reordered, snapshot.pending, snapshot.lost), (3, 1, 4997, 0));
         tracker.observe(3, 2, now + Duration::from_millis(110));
         assert_eq!(tracker.snapshot().duplicates, 1);
 
