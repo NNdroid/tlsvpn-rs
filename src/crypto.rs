@@ -265,7 +265,7 @@ mod server_response_proof_tests {
         let unsigned = br#"{"server_proof":"","protocol_version":7,"success":true,"ipv4":"10.0.0.2"}"#;
         let proof = server_response_proof_hex(unsigned, &exporter).unwrap();
         let raw = format!(
-            r#"{{"server_proof":"{}","protocol_version":6,"success":true,"ipv4":"10.0.0.2"}}"#,
+            r#"{{"server_proof":"{}","protocol_version":7,"success":true,"ipv4":"10.0.0.2"}}"#,
             proof
         );
         assert!(verify_server_response_proof(&proof, raw.as_bytes(), &exporter));
@@ -305,10 +305,10 @@ mod server_response_proof_tests {
     #[test]
     fn response_proof_rejects_duplicate_keys_at_every_depth() {
         let exporter = [0x73u8; PSK_PROOF_LEN];
-        let unsigned_top = br#"{"server_proof":"","protocol_version":6,"success":true}"#;
+        let unsigned_top = br#"{"server_proof":"","protocol_version":7,"success":true}"#;
         let top_proof = server_response_proof_hex(unsigned_top, &exporter).unwrap();
         let duplicate_top = format!(
-            r#"{{"server_proof":"{}","\u0073erver_proof":"ignored","protocol_version":6,"success":true}}"#,
+            r#"{{"server_proof":"{}","\u0073erver_proof":"ignored","protocol_version":7,"success":true}}"#,
             top_proof
         );
         assert!(!verify_server_response_proof(
@@ -317,10 +317,10 @@ mod server_response_proof_tests {
             &exporter
         ));
 
-        let unsigned_nested = br#"{"server_proof":"","protocol_version":6,"success":true,"meta":{"x":1}}"#;
+        let unsigned_nested = br#"{"server_proof":"","protocol_version":7,"success":true,"meta":{"x":1}}"#;
         let nested_proof = server_response_proof_hex(unsigned_nested, &exporter).unwrap();
         let duplicate_nested = format!(
-            r#"{{"server_proof":"{}","protocol_version":6,"success":true,"meta":{{"x":1,"x":2}}}}"#,
+            r#"{{"server_proof":"{}","protocol_version":7,"success":true,"meta":{{"x":1,"x":2}}}}"#,
             nested_proof
         );
         assert!(!verify_server_response_proof(
