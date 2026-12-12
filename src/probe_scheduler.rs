@@ -360,8 +360,8 @@ impl RttProbeScheduler {
 
     fn sweep_directional_loss(&self, state: &mut RttState) {
         let now = Instant::now();
-        state.inbound_seq.sweep(fr.recv_at);
-        state.return_seq.sweep(fr.recv_at);
+        state.inbound_seq.sweep(now);
+        state.return_seq.sweep(now);
         self.publish_sequence_snapshot(state.inbound_seq.snapshot(), true);
         self.publish_sequence_snapshot(state.return_seq.snapshot(), false);
     }
