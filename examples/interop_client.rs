@@ -662,9 +662,9 @@ fn main() {
     if !resp.success {
         fail(&format!("handshake rejected: {}", resp.message));
     }
-    if resp.protocol_version != Some(6) || resp.session_epoch.unwrap_or(0) == 0 {
+    if resp.protocol_version != Some(PROTOCOL_VERSION) || resp.session_epoch.unwrap_or(0) == 0 {
         fail(&format!(
-            "server lacks protocol-v6 authenticated key epochs: version={:?} epoch={:?}",
+            "server lacks protocol-v7 authenticated key epochs: version={:?} epoch={:?}",
             resp.protocol_version, resp.session_epoch
         ));
     }
