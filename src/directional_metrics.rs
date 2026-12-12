@@ -314,6 +314,20 @@ mod tests {
     }
 
     #[test]
+    fn expired_oversized_gap_late_arrival_is_not_double_counted() {
+        let mut tracker = DirectionalSequenceTracker::default();
+        let now = Instant::now();
+        tracker.observe(4, 1, now);
+        tracker.observe(4, 5000, now);
+
+        tracker.observe(4, 2, now + Duration::from_secs(3));
+        let snapshot = tracker.snapshot();
+        assert_eq!((snapshot.lost, snapshot.late, snapshot.pending), (1, 1, 4997));
+        tracker.sweep(now + Duration::from_secs(4));
+        assert_eq!((tracker.snapshot().lost, tracker.snapshot().pending), (4998, 0));
+    }
+
+    #[test]
     fn variation_tracker_ignores_reordered_samples_and_resets_epoch() {
         let mut tracker = DirectionalVariationTracker::default();
         assert_eq!(tracker.observe(1, 1, 100, 200), None);
