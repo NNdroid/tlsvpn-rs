@@ -1,8 +1,8 @@
-# TLSVPN Protocol v6
+# TLSVPN Protocol v7
 
 Status: normative protocol specification for the current implementation.
 
-This document is the protocol source of truth. Code, tests and cross-language implementations MUST follow it. Protocol v6 requires TLS-exporter authentication of every successful server handshake response and intentionally does **not** preserve wire compatibility with v5.
+This document is the protocol source of truth. Code, tests and cross-language implementations MUST follow it. Protocol v7 adds directional measurement probe/reply frames and intentionally does **not** preserve wire compatibility with v6. It retains the v6 TLS-exporter authentication requirement.
 
 ## 1. Transport and connection model
 
@@ -11,16 +11,16 @@ TLSVPN runs over TCP protected by TLS. One logical VPN session may use multiple 
 The application protocol version is exactly:
 
 ```text
-protocol_version = 6
+protocol_version = 7
 ```
 
-A peer advertising any other version MUST be rejected. There is no v5 fallback, downgrade path, legacy magic dispatch, or alternate interpretation of v6 bytes.
+A peer advertising any other version MUST be rejected. There is no v6 fallback, downgrade path, legacy magic dispatch, or alternate interpretation of v7 bytes.
 
 The implementation currently advertises ALPN `h2`; TLS is still used as a byte-stream transport, not as HTTP/2 framing.
 
 ### 1.1 Logical session versus physical connection
 
-A logical session owns the global data sequence, inner-AEAD epoch, FEC encoder/decoder state, reorder state, tunnel addresses and session-token state.
+A logical session owns the global data sequence, inner-AEAD epoch, FEC encoder/decoder state, reorder state, tunnel addresses and session token state.
 
 A physical TCP/TLS connection is only one transport path belonging to that logical session. Losing or replacing one physical path does **not** by itself create a new logical session epoch.
 
@@ -77,7 +77,7 @@ The client sends a JSON object with these fields:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `protocol_version` | integer | MUST equal `6`. |
+| `protocol_version` | integer | MUST equal `7`. |
 | `client_instance` | string | Process-instance identity; a changed instance establishes a new session epoch. |
 | `conn_id` | string | Diagnostic UUID identifying one physical connection. |
 | `client_id` | string | Stable logical client UUID derived from authenticated identity inputs. |
@@ -94,11 +94,12 @@ The client sends a JSON object with these fields:
 | `fec` | bool | Requests XOR FEC. |
 | `fec_group` | integer | XOR FEC group size K. Protocol range is 2..64; server policy may narrow it. |
 | `encrypt` | bool | Whether inner AEAD is enabled. |
+| `rtt_probe` | bool | Declares support for cross-path RTT probes (`0x03`/`0x04`). Enabled only if the server echoes it. |
 | `enc_algo` | integer | Exact inner-AEAD algorithm identifier. |
 | `session_token` | string | Random existing-session possession token, encoded as 64 hex characters. |
 | `peer_info` | object | Diagnostic peer metadata only. |
 
-The server MUST require exact v6 and exact configured inner-encryption compatibility. An invalid FEC request is rejected rather than silently clamped to another wire value.
+The server MUST require exact v7 and exact configured inner-encryption compatibility. An invalid FEC request is rejected rather than silently clamped to another wire value.
 
 ## 5. Handshake response
 
@@ -106,7 +107,7 @@ A successful response contains:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `server_proof` | string | Mandatory 32-byte HMAC-SHA256 over the exact response JSON with this field empty. |
+| `server_proof` | string | Mandatory 32-byte HMAC-SHA256 over the exact response JSON with this field set to an empty string. |
 | `protocol_version` | integer | MUST equal `6`. |
 | `session_epoch` | integer | Logical key/sequence epoch. |
 | `success` | bool | Handshake result. |
@@ -116,11 +117,12 @@ A successful response contains:
 | `ipv4` / `ipv6` | string | Assigned tunnel addresses. |
 | `gw_v4` / `gw_v6` | string | Tunnel gateway addresses. |
 | `padding` | string | Handshake camouflage material. |
-| `brutal_groups` | bool | Negotiated grouped-rate semantics. |
+| `brutal_groups` | bool | Negotiated grouped rate semantics. |
 | `brutal_total_tx` / `brutal_total_rx` | integer | Negotiated aggregate Mbps budgets. |
 | `fec` | bool | Negotiated FEC enablement. |
 | `fec_group` | integer | Negotiated XOR group size K. |
 | `encrypt` | bool | Negotiated inner-AEAD enablement. |
+| `rtt_probe` | bool | Echo of the request: the server's agreement to enable cross-path RTT probes. |
 | `enc_algo` | integer | Exact selected inner-AEAD algorithm. |
 | `enc_salt` | string | 8-byte client→server inner-AEAD salt, hex encoded. |
 | `enc_salt2` | string | 8-byte server→client inner-AEAD salt, hex encoded. |
@@ -128,13 +130,28 @@ A successful response contains:
 | `tls` | object | Server-observed TLS diagnostics. |
 | `peer_info` | object | Authenticated peer diagnostics. |
 
-Fields using `omitempty`/`skip_serializing_if` may be absent only when their semantic value is empty. Absence never enables a legacy interpretation. `protocol_version=6` is mandatory on every request and successful response.
+Fields using `omitempty` may be absent only when their semantic value is empty. Absence never enables a legacy interpretation. `protocol_version=7` is mandatory on every request and successful response.
 
-### 5.1 Server response authentication (protocol v6)
+### 5.1 Server response authentication (retained from protocol v6)
 
-Every successful response MUST include `server_proof`, a 32-byte HMAC-SHA256 encoded as 64 lowercase hexadecimal characters. The server first serializes the complete response with `server_proof` set to the empty string, computes the proof over those exact bytes, and then serializes the response with the proof populated. The client replaces the single received `server_proof` value with an empty string in the original JSON byte sequence and verifies the HMAC before trusting or applying any response field. Missing, duplicate, malformed, or invalid proofs MUST fail closed.
+Every successful `HandshakeResp` MUST contain `server_proof`, a 32-byte HMAC-SHA256 encoded as 64 lowercase hexadecimal characters. The client MUST verify this proof before trusting or applying **any** response field, including assigned addresses, gateways, FEC/encryption negotiation, session epoch, session token, TLS diagnostics, or peer metadata. Missing, malformed, or invalid proofs MUST fail the handshake; there is no compatibility fallback.
 
-The exporter label is `tlsvpn server response proof v1` (empty context, 32 bytes). The HMAC input is the domain separator `tlsvpn handshake response authentication v1` followed by one NUL byte and the exact unsigned response JSON bytes. This uses a distinct exporter label from the client PSK proof and avoids cross-language JSON re-serialization differences.
+The proof is bound to a distinct TLS exporter label:
+
+```text
+exporter = TLS-Exporter(
+  label   = "tlsvpn server response proof v1",
+  context = empty,
+  length  = 32
+)
+message = "tlsvpn handshake response authentication v1" || 0x00
+          || exact JSON(HandshakeResp with server_proof = "")
+server_proof = hex(HMAC-SHA256(key=exporter, message=message))
+```
+
+The server first serializes the complete response with `server_proof` set to the empty string, MACs those exact bytes, then serializes the response again with the 64-character proof. The client locates the single `server_proof` JSON string and replaces only its value with the empty string in the received byte sequence before verifying. This authenticates every response byte and avoids cross-language JSON re-serialization or escaping differences. Duplicate or missing proof fields MUST be rejected. The exporter label is independent of the client PSK-proof label, providing cryptographic domain separation.
+
+The server MUST generate the proof only after all successful response fields have been finalized. A client MUST verify it in constant time and MUST NOT perform route, address, token, cipher, FEC, peer-info, or rate-limit configuration changes before verification.
 
 ### 5.2 `peer_info`
 
@@ -171,7 +188,7 @@ offered_groups            []uint16
 offered_alpn              []string
 ```
 
-The current fingerprint kind is `tls-clienthello-v1`. It is diagnostic and MUST NOT be used as application authentication input.
+The current fingerprint kind is `tls-clienthello-v1`. It is project-specific and MUST NOT be used as application authentication input.
 
 ## 6. Session token and epoch rules
 
@@ -206,16 +223,85 @@ The receiver maintains a global reorder buffer keyed by this sequence. A physica
 
 For every non-empty post-handshake frame with `seq=0`, payload byte 0 is `control_kind`.
 
-Current v3 kinds:
+Current typed control kinds:
 
 ```text
 0x01  FEC_PARITY
 0x02  FEC_MODE
+0x07  ACTIVE_PATHS
+0x08  MEASUREMENT_PROBE
+0x09  MEASUREMENT_REPLY
 ```
 
-No other kind is valid in protocol v6. Unknown kinds are protocol errors.
+The v6 RTT kinds `0x03`/`0x04` and four-timestamp clock kinds `0x05`/`0x06`
+are invalid in protocol v7. They are not parsed, dispatched, or negotiated.
+Unknown kinds are protocol errors.
 
 An empty `seq=0` payload is KEEPALIVE and has no `control_kind` byte.
+
+
+
+## 8.1 Directional measurement probe/reply (protocol v7)
+
+Protocol v7 uses one paired probe format in the RTT scheduler. Each endpoint stamps events in its own
+monotonic clock domain. The timestamps are never subtracted across hosts; paired
+interval deltas independently measure forward and reverse delay variation. The
+runtime tracker maintains directional sequence/loss and per-path variation state.
+The per-connection API snapshot and WebUI expose signed TX variation, two RX
+measurement legs, session-global sequence/loss counters, and explicit absolute-OWD
+calibration status. Routing policy integration remains a later shadow-mode stage.
+
+Both frame payloads are exactly 38 bytes:
+
+```text
+0       1       2             6             10            14
++-------+-------+-------------+-------------+-------------+
+| kind  | flags | epoch u32   | sequence u32| reply_on u32|
++-------+-------+-------------+-------------+-------------+
+| sender_monotonic_ns u64                                  |
++----------------------------------------------------------+
+| peer_receive_monotonic_ns u64                            |
++----------------------------------------------------------+
+| peer_reply_send_monotonic_ns u64                         |
++----------------------------------------------------------+
+```
+
+All integers are unsigned big-endian. `flags` MUST be zero. `epoch` and
+`sequence` MUST be nonzero. Sequence is a uint32 monotonic within the
+originating measurement epoch. Before sequence exhaustion, the sender rotates
+to a new nonzero epoch and restarts at sequence 1; pending probes from the old
+epoch are discarded. Receivers reset that direction's sequence and variation
+trackers when the new epoch is first observed. Sequence values are never reused
+inside one epoch. The physical receive path is determined from the connection
+carrying the frame, never from a peer-supplied path index.
+
+- `0x08 MEASUREMENT_PROBE`: `reply_on` selects the physical return path;
+  `sender_monotonic_ns` is patched immediately before write; both peer
+  timestamp fields MUST be zero.
+- `0x09 MEASUREMENT_REPLY`: echoes `epoch`, `sequence`, and the original
+  `sender_monotonic_ns`; `reply_on` MUST be zero.
+  `peer_receive_monotonic_ns` records when the responder received the probe;
+  `peer_reply_send_monotonic_ns` is patched immediately before reply write.
+
+For successive paired samples, the initiator computes:
+
+```text
+forward_variation = peer_receive_delta - sender_send_delta
+reverse_variation = local_receive_delta - peer_reply_send_delta
+```
+
+A fixed clock offset cancels in each interval difference. Clock-rate drift,
+timestamp capture placement, and scheduling delay remain error sources and
+must be bounded or reported. The responder can independently track incoming
+probe sequence gaps and forward delay variation. The initiator tracks reply
+sequence gaps and reverse delay variation. Per-path variation state is keyed
+by the actual receiving path. Duplicates do not increase received count; loss
+is finalized only after the common reorder/late-arrival deadline; late packets
+are reported separately and never rewrite finalized loss.
+
+Absolute one-way delay is not defined by this frame. It remains unavailable
+unless the endpoints have independently calibrated clocks with a defensible
+synchronization error bound. RTT/2 MUST NOT be substituted.
 
 ## 9. FEC_PARITY (`control_kind = 0x01`)
 
@@ -302,9 +388,7 @@ If an additional backend joins before any real SUSPEND has existed, no RESUME is
 
 FEC_MODE and the data it governs are ordered by sender authority, not by receiver-local connection count.
 
-A backend MUST receive the current FEC_MODE generation before its first governed data record. Implementations may enqueue the control and governed data as one batch or as consecutive records in the same backend queue, provided no governed record can overtake the control on that physical stream.
-
-The backend records the generation only after successful control enqueue. If preferred-path enqueue fails and data falls back to another backend, the backend that actually accepts the data MUST be synchronized first.
+The sender prepends the current FEC_MODE descriptor to the same backend-channel batch as the first governed data batch actually accepted by that backend after scheduler fallback. The backend records that generation only after successful enqueue.
 
 The boundary, not immediate byte adjacency, defines applicability. A control may legally appear before already queued data whose sequence lies before the boundary.
 
@@ -326,7 +410,47 @@ For one logical sender:
 
 These rules guarantee that temporary path loss can trigger RX CPU bypass without sacrificing in-flight pre-collapse recovery or reusing AEAD nonces.
 
-## 11. FEC decoder cleanup and reorder interaction
+### 10.6 RTT_PROBE and RTT_REPLY (`control_kind = 0x03 / 0x04`)
+
+Cross-path RTT probes measure each physical connection's forward and return one-way latency, so the multipath scheduler can pick the minimum-forward path for egress and the minimum-return path for ingress instead of assuming a symmetric `rtt/2`.
+
+Both kinds share one fixed 18-byte payload:
+
+```text
+0        1        2              6               10                18
++--------+--------+--------------+----------------+-----------------+
+| kind   | flags  | nonce u32 BE | reply_on u32 BE| send_ts u64 BE  |
++--------+--------+--------------+----------------+-----------------+
+```
+
+- `flags` MUST be zero. Any other value makes the frame malformed.
+- `nonce` is the initiator-local correlation id, non-zero, unique per outstanding probe.
+- `reply_on` names the physical connection index the peer MUST send `RTT_REPLY` on. In `RTT_REPLY` it MUST be zero.
+- `send_ts` is a `UnixNano()` timestamp written by the sending goroutine at write time. A probe carries zero until written; a reply echoes the value from the probe it answers. Only the initiator compares timestamps, so the clocks never have to agree.
+
+A probe sent on connection `i` and answered on connection `j` measures
+
+```text
+RTT(i,j) = fwd(i) + ret(j)
+```
+
+Both endpoints run the same machinery symmetrically. Anchoring on the reference connection `ref` (lowest live index) and taking the generating set `{RTT(i,ref)} ∪ {RTT(ref,j)}`, the relative one-way latencies follow:
+
+```text
+fwd(i) = decayed_min(RTT(i,ref)) - anchor(ref)
+ret(j) = decayed_min(RTT(ref,j)) - anchor(ref)
+anchor(ref) = tcpi_min_rtt(ref) / 2, else decayed_min(RTT(ref,ref)) / 2
+```
+
+`decayed_min` rises slowly and drops instantly, mirroring the kernel's `min_rtt` semantics. The anchor constant cancels in the argmin, so a non-symmetric reference connection biases only the displayed values, never the routing decision.
+
+Convergence is optional: until an estimate exists the scheduler falls back to `min_rtt/2` and then `srtt/2`, which is the pre-probe behaviour.
+
+Probes are negotiated: a client declares `rtt_probe` in the handshake request and the server answers with the same field. Neither side emits `0x03`/`0x04` unless both agreed, which keeps older peers safe.
+
+Timing is deliberately non-periodic: the base interval is 500 ms with uniform jitter in [250, 750] ms, and the generating set rotates one pair per interval. A backend registration or stall recovery triggers an immediate extra round.
+
+Anti-fingerprinting: probe and reply records are ordinary `seq=0` control records written through the same padded frame writer as data and keepalive records. They therefore inherit the per-frame random padding bucket and the random pool overwrite (Section 13), so their size and byte content are indistinguishable from traffic the path already carries. They carry no payload of their own beyond the 18-byte header and never enter the FEC decoder.
 
 On SUSPEND, groups wholly inside the now-unrecoverable bypass interval may be released immediately without incrementing FEC-loss counters.
 
@@ -401,7 +525,7 @@ AAD = wire_len_u32_be || seq_u32_be
 
 For normal data, `seq` is the data sequence. For parity-body encryption, `seq` is `group_start`.
 
-Post-handshake typed-control descriptors are not inner-AEAD encrypted; TLS authenticates them. The optional FEC parity body remains independently authenticated by the FEC AEAD domain.
+Post-handshake typed control descriptors are not inner-AEAD encrypted; TLS authenticates them. The optional FEC parity body remains independently authenticated by the FEC AEAD domain.
 
 ## 13. Padding
 
@@ -420,9 +544,11 @@ Data is sent once on the selected physical backend; it is not copied to every pa
 
 FEC parity is generated once per complete group and assigned according to the FEC path policy.
 
-After successful enqueue, a backend queue owns its frame descriptor/payload. FEC_MODE fencing follows the actual backend that accepted the governed data after scheduler fallback.
+After successful enqueue, a backend channel owns its frame descriptors/payloads. FEC_MODE fencing follows the actual backend that accepted the governed data after scheduler fallback.
 
 Sender backend registration/unregistration is the topology authority used by the dynamic FEC state machine.
+
+Path choice is per direction. Each sender ranks its backends by the one-way latency estimate of its own egress direction — forward for the client's transmit port, return for the server's session port — and falls back to `tcpi_min_rtt/2` and then `srtt/2` while the probe estimates have not converged (Section 10.6). Quality ranking and eligibility envelopes use `tcpi_min_rtt` rather than `srtt`, because the congestion-free floor keeps the candidate set stable; the ETA prediction still uses `srtt`.
 
 ## 15. Keepalive and failure detection
 
@@ -447,6 +573,7 @@ At minimum, these are protocol errors in v3:
 - unknown non-empty post-handshake `control_kind`;
 - malformed FEC_MODE payload, non-zero reserved flags, zero generation or invalid boundary;
 - malformed FEC_PARITY descriptor;
+- malformed RTT_PROBE/RTT_REPLY payload: length other than 18 bytes, or non-zero reserved flags. A malformed probe is dropped silently rather than tearing the connection, because it is measurement traffic and loss is tolerable.
 - FEC control traffic when FEC was not negotiated;
 - impossible/invalid negotiated FEC group parameters;
 - incompatible inner-encryption settings or algorithm;
@@ -457,7 +584,7 @@ Protocol errors MUST terminate the affected physical connection rather than rein
 
 ## 17. Cross-language conformance
 
-`testdata/protocol_golden.json` in the Go repository is the machine-readable deterministic wire contract. It MUST carry `version: 6` and be regenerated whenever a deliberate v3 wire change is made.
+`testdata/protocol_golden.json` is the machine-readable deterministic wire contract. It MUST carry `version: 6` and be regenerated whenever a deliberate v3 wire change is made.
 
 Go and Rust implementations MUST validate the same golden vectors for:
 

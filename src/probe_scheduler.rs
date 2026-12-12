@@ -16,8 +16,8 @@
 //! 就绪分支随机选择，与 Go select 语义一致。
 
 use crate::clock_offset as co;
-use crate::protocol::{CONTROL_KIND_CLOCK_PROBE, CONTROL_KIND_RTT_PROBE};
-use crate::rtt_probe as rp;
+use crate::directional_metrics::{DirectionalSequenceTracker, DirectionalVariationTracker};
+use crate::protocol::{CONTROL_KIND_CLOCK_PROBE, CONTROL_KIND_MEASUREMENT_PROBE};
 use crate::routing_policy::one_way_rank_encode;
 use crossbeam_channel::{after, bounded, select, Sender};
 use std::collections::HashMap;
@@ -62,13 +62,13 @@ const RTT_PROBE_JITTER_ALLOW_MAX_US: i64 = 5000;
 const CLOCK_OFFSET_BASE_INTERVAL_MS: u64 = 500;
 const CLOCK_OFFSET_JITTER_MS: u64 = 250;
 
-/// 判 θ 可信所需最少样本数。
+/// 判复合统计量稳定所需最少样本数（不代表时钟校准可信）。
 const CLOCK_OFFSET_MIN_SAMPLES: usize = 8;
 /// 样本环形缓冲容量上限。
 const CLOCK_OFFSET_SAMPLE_CAP: usize = 256;
 /// MAD→标准差的正态一致性常数（1/0.6745）。
 const CLOCK_OFFSET_MAD_SCALE: f64 = 1.4826;
-/// 判 θ 可用的残余不确定度上限（µs）。
+/// 复合统计量的样本离散度阈值（µs），不是时钟校准误差界。
 const CLOCK_OFFSET_UNCERTAINTY_MAX_US: u64 = 2000;
 
 /// 选路层编码零点（µs）——与 routing_policy::ONE_WAY_RANK_ZERO_US 一致，此处
@@ -83,6 +83,8 @@ pub trait ProbeTarget: Send + Sync + 'static {
     /// 非阻塞投递探针帧载荷到该连接的 probe_ch。返回是否投递成功（false = 通道满，
     /// 调用方移除 pending，对齐 Go 的 select-default-delete）。
     fn push_probe(&self, payload: Vec<u8>) -> bool;
+    /// Atomic per-backend telemetry state used by the directional measurement publisher.
+    fn scheduler_state(&self) -> &crate::adaptive_multipath::SchedulerBackendState;
     /// 发布 RTT 探针分解结果到 Backend 原子。fwd/ret 为 None 表示该方向本轮
     /// 无测量（不覆盖旧值，对齐 Go recomputeAll 的 `if f, ok := fwdRaw[i]`）。
     /// 选路 rank 为**有效值**（max(decayed-min 地板, recent-typical − 抖动容差)）
@@ -174,10 +176,15 @@ struct PendingProbe {
 
 struct RttFrame {
     kind: u8,
+    epoch: u32,
     nonce: u32,
     reply_on: u32,
     send_ts: u64,
+    peer_recv_ns: u64,
+    peer_send_ns: u64,
+    recv_at: Instant,
     recv_at_ns: u64,
+    src_conn: usize,
 }
 
 /// 调度器句柄（Arc 共享）：线程安全入口。
@@ -193,6 +200,12 @@ pub struct RttProbeScheduler {
 
 /// run 线程独占的调度状态。
 struct RttState {
+    epoch: u32,
+    inbound_seq: DirectionalSequenceTracker,
+    return_seq: DirectionalSequenceTracker,
+    inbound_variation: HashMap<usize, DirectionalVariationTracker>,
+    forward_variation: HashMap<usize, DirectionalVariationTracker>,
+    reverse_variation: HashMap<usize, DirectionalVariationTracker>,
     pending: HashMap<u32, PendingProbe>,
     decay: HashMap<(u32, u32), u64>,      // decayed-min per (src,dst)，ns
     last_decay: HashMap<(u32, u32), Instant>, // 每 key 独立的慢升计时
@@ -237,6 +250,12 @@ impl RttProbeScheduler {
         };
         // run 线程拥有调度状态；句柄经 Arc 共享。
         let state = RttState {
+            epoch: (rand_u64() as u32).max(1),
+            inbound_seq: DirectionalSequenceTracker::default(),
+            return_seq: DirectionalSequenceTracker::default(),
+            inbound_variation: HashMap::with_capacity(8),
+            forward_variation: HashMap::with_capacity(8),
+            reverse_variation: HashMap::with_capacity(8),
             pending: HashMap::with_capacity(16),
             decay: HashMap::with_capacity(32),
             last_decay: HashMap::with_capacity(32),
@@ -277,19 +296,23 @@ impl RttProbeScheduler {
     }
 
     /// 读循环回调（在物理连接读 goroutine 内调用，必须非阻塞）。
-    pub fn on_frame(&self, payload: &[u8], _src_conn: usize) {
-        if !rp::is_rtt_probe_frame(payload) {
-            return;
-        }
-        let Ok((kind, nonce, reply_on, send_ts)) = rp::parse_rtt_probe_frame(payload) else {
+    pub fn on_frame(&self, payload: &[u8], src_conn: usize) {
+        let recv_at = Instant::now();
+        let recv_at_ns = crate::rtt_probe::monotonic_ns_at(recv_at);
+        let Ok(fr) = crate::measurement_probe::parse_measurement_probe_frame(payload) else {
             return;
         };
         let _ = self.replies_tx.try_send(RttFrame {
-            kind,
-            nonce,
-            reply_on,
-            send_ts,
-            recv_at_ns: unix_ns(),
+            kind: fr.kind,
+            epoch: fr.epoch,
+            nonce: fr.sequence,
+            reply_on: fr.reply_on,
+            send_ts: fr.send_ns,
+            peer_recv_ns: fr.peer_recv_ns,
+            peer_send_ns: fr.peer_send_ns,
+            recv_at,
+            recv_at_ns,
+            src_conn,
         });
     }
 
@@ -303,6 +326,7 @@ impl RttProbeScheduler {
         loop {
             select! {
                 recv(kick_rx) -> _ => {
+                    self.sweep_directional_loss(&mut state);
                     if self.enabled.load(Ordering::Relaxed) {
                         // kick 语义=拓扑可能变了（后端注册/stall 恢复）：置满收敛
                         // 爆发，让新路径的全生成集在数百毫秒内覆盖，而不是等轮转
@@ -313,7 +337,7 @@ impl RttProbeScheduler {
                 }
                 recv(replies_rx) -> fr => {
                     if let Ok(fr) = fr {
-                        if fr.kind == CONTROL_KIND_RTT_PROBE {
+                        if fr.kind == CONTROL_KIND_MEASUREMENT_PROBE {
                             self.respond(&mut state, fr);
                         } else {
                             self.absorb(&mut state, fr);
@@ -325,12 +349,21 @@ impl RttProbeScheduler {
                     RTT_PROBE_BASE_INTERVAL_MS,
                     RTT_PROBE_JITTER_MS,
                 ))) -> _ => {
+                    self.sweep_directional_loss(&mut state);
                     if self.enabled.load(Ordering::Relaxed) {
                         self.issue_round(&mut state);
                     }
                 }
             }
         }
+    }
+
+    fn sweep_directional_loss(&self, state: &mut RttState) {
+        let now = Instant::now();
+        state.inbound_seq.sweep(now);
+        state.return_seq.sweep(now);
+        self.publish_sequence_snapshot(state.inbound_seq.snapshot(), true);
+        self.publish_sequence_snapshot(state.return_seq.snapshot(), false);
     }
 
     fn issue_round(&self, state: &mut RttState) {
@@ -427,11 +460,13 @@ impl RttProbeScheduler {
         let Some(b) = (self.resolve)(src_conn) else {
             return;
         };
-        state.nonce = state.nonce.wrapping_add(1);
-        if state.nonce == 0 {
-            state.nonce = state.nonce.wrapping_add(1);
+        let (epoch, nonce, rolled) =
+            crate::measurement_probe::next_measurement_identity(state.epoch, state.nonce);
+        state.epoch = epoch;
+        state.nonce = nonce;
+        if rolled {
+            state.pending.clear();
         }
-        let nonce = state.nonce;
         state.pending.insert(
             nonce,
             PendingProbe {
@@ -442,7 +477,7 @@ impl RttProbeScheduler {
         );
         self.sweep_pending(state);
         let mut payload = Vec::new();
-        rp::append_rtt_probe_frame(&mut payload, nonce, reply_on as u32);
+        crate::measurement_probe::append_measurement_probe_frame(&mut payload, state.epoch, nonce, reply_on as u32);
         if !b.push_probe(payload) {
             // 通道满：放弃本次探针，移除 pending。
             state.pending.remove(&nonce);
@@ -485,18 +520,69 @@ impl RttProbeScheduler {
         }
     }
 
+    fn publish_sequence_snapshot(
+        &self,
+        snapshot: crate::directional_metrics::DirectionalSequenceSnapshot,
+        peer_probe: bool,
+    ) {
+        let total = snapshot.received.saturating_add(snapshot.lost);
+        let loss_ppm = if total == 0 {
+            0
+        } else {
+            ((snapshot.lost as f64 / total as f64) * 1_000_000.0) as u64
+        };
+        for index in (self.active_conns)() {
+            if let Some(backend) = (self.resolve)(index) {
+                let metrics = backend.scheduler_state();
+                if peer_probe {
+                    metrics.peer_probe_loss_ppm.store(loss_ppm, Ordering::Relaxed);
+                    metrics.peer_probe_received.store(snapshot.received, Ordering::Relaxed);
+                    metrics.peer_probe_lost.store(snapshot.lost, Ordering::Relaxed);
+                    metrics.peer_probe_duplicates.store(snapshot.duplicates, Ordering::Relaxed);
+                    metrics.peer_probe_reordered.store(snapshot.reordered, Ordering::Relaxed);
+                    metrics.peer_probe_late.store(snapshot.late, Ordering::Relaxed);
+                    metrics.peer_probe_pending.store(snapshot.pending, Ordering::Relaxed);
+                } else {
+                    metrics.reply_probe_loss_ppm.store(loss_ppm, Ordering::Relaxed);
+                    metrics.reply_probe_received.store(snapshot.received, Ordering::Relaxed);
+                    metrics.reply_probe_lost.store(snapshot.lost, Ordering::Relaxed);
+                    metrics.reply_probe_duplicates.store(snapshot.duplicates, Ordering::Relaxed);
+                    metrics.reply_probe_reordered.store(snapshot.reordered, Ordering::Relaxed);
+                    metrics.reply_probe_late.store(snapshot.late, Ordering::Relaxed);
+                    metrics.reply_probe_pending.store(snapshot.pending, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
     /// 收到对端探针请求：按 reply_on 把回包注入目标连接。
-    fn respond(&self, _state: &mut RttState, fr: RttFrame) {
+    fn respond(&self, state: &mut RttState, fr: RttFrame) {
+        state.inbound_seq.observe(fr.epoch, fr.nonce, fr.recv_at);
+        state.inbound_seq.sweep(fr.recv_at);
+        self.publish_sequence_snapshot(state.inbound_seq.snapshot(), true);
+        let variation = state.inbound_variation.entry(fr.src_conn).or_default();
+        let _ = variation.observe(fr.epoch, fr.nonce, fr.send_ts, fr.recv_at_ns);
+        if let Some(b) = (self.resolve)(fr.src_conn) {
+            let metrics = b.scheduler_state();
+            metrics.rx_probe_delay_variation_ns.store(variation.last_ns, Ordering::Relaxed);
+            metrics.rx_probe_delay_variation_ewma_ns.store(variation.ewma_ns, Ordering::Relaxed);
+            metrics.rx_probe_delay_variation_samples.store(variation.count, Ordering::Relaxed);
+        }
         let Some(b) = (self.resolve)(fr.reply_on as usize) else {
             return;
         };
         let mut payload = Vec::new();
-        rp::append_rtt_reply_frame(&mut payload, fr.nonce, fr.send_ts);
+        crate::measurement_probe::append_measurement_reply_frame(
+            &mut payload, fr.epoch, fr.nonce, fr.send_ts, fr.recv_at_ns,
+        );
         let _ = b.push_probe(payload);
     }
 
     /// 收到回包：查 nonce、算 RTT、更新 decayed-min 与 recent-typical、重算 fwd/ret。
     fn absorb(&self, state: &mut RttState, fr: RttFrame) {
+        if fr.epoch != state.epoch {
+            return; // discard replies from an earlier logical session epoch
+        }
         let Some(p) = state.pending.remove(&fr.nonce) else {
             return;
         };
@@ -506,8 +592,27 @@ impl RttProbeScheduler {
             b.note_probe_reply();
         }
         let recv_ns = fr.recv_at_ns;
-        if fr.send_ts == 0 || fr.send_ts > recv_ns {
-            return; // 无有效 send_ts 或时钟异常，丢弃
+        if fr.send_ts == 0 || fr.send_ts > recv_ns || fr.peer_recv_ns == 0 || fr.peer_send_ns == 0 {
+            return; // 无完整配对时间戳，丢弃
+        }
+        state.return_seq.observe(fr.epoch, fr.nonce, fr.recv_at);
+        state.return_seq.sweep(fr.recv_at);
+        self.publish_sequence_snapshot(state.return_seq.snapshot(), false);
+        let forward = state.forward_variation.entry(p.src_conn).or_default();
+        let _ = forward.observe(fr.epoch, fr.nonce, fr.send_ts, fr.peer_recv_ns);
+        if let Some(b) = (self.resolve)(p.src_conn) {
+            let metrics = b.scheduler_state();
+            metrics.tx_delay_variation_ns.store(forward.last_ns, Ordering::Relaxed);
+            metrics.tx_delay_variation_ewma_ns.store(forward.ewma_ns, Ordering::Relaxed);
+            metrics.tx_delay_variation_samples.store(forward.count, Ordering::Relaxed);
+        }
+        let reverse = state.reverse_variation.entry(p.reply_on).or_default();
+        let _ = reverse.observe(fr.epoch, fr.nonce, fr.peer_send_ns, recv_ns);
+        if let Some(b) = (self.resolve)(p.reply_on) {
+            let metrics = b.scheduler_state();
+            metrics.rx_reply_delay_variation_ns.store(reverse.last_ns, Ordering::Relaxed);
+            metrics.rx_reply_delay_variation_ewma_ns.store(reverse.ewma_ns, Ordering::Relaxed);
+            metrics.rx_reply_delay_variation_samples.store(reverse.count, Ordering::Relaxed);
         }
         let mut rtt = recv_ns - fr.send_ts;
         if rtt == 0 {
@@ -774,7 +879,7 @@ pub struct ClockPublish {
     pub converged: AtomicBool,
 }
 
-/// 维护样本缓冲，线性最小化估计 θ（ns，A 相对 B）+ 不确定度 U（µs）。
+/// 维护样本缓冲，估计 θ+(F-R)/2 复合统计量及样本离散度；不是时钟校准器。
 struct ClockEstimator {
     samples: Vec<OffsetSample>,
     head: usize, // 环形游标
@@ -840,7 +945,7 @@ impl ClockEstimator {
         if n < CLOCK_OFFSET_MIN_SAMPLES {
             return;
         }
-        // 每个往返给出一个 θ 约束：θ_i = ((t2-t1) - (t4-t3))/2 = (B-F)/2。
+        // 每个往返给出一个复合观测：((t2-t1) - (t4-t3))/2 = θ+(F-R)/2。
         let now = Instant::now();
         let mut est: Vec<i64> = Vec::with_capacity(n);
         for s in &self.samples {
@@ -981,16 +1086,15 @@ impl ClockOffsetScheduler {
         let _ = self.stop_tx.try_send(());
     }
 
-    /// 当前估计：θ(ns)、不确定度 U(µs)、是否可信。
+    /// Absolute clock calibration is unavailable without an independent
+    /// synchronization source or a defensible path-asymmetry bound. The internal
+    /// four-timestamp statistic includes both clock offset and path asymmetry;
+    /// statistical convergence/MAD is not a calibration error bound.
+    ///
+    /// Keep the tuple API for compatibility, but never publish the composite
+    /// observation as a trustworthy clock offset.
     pub fn theta_ns(&self) -> (i64, u64, bool) {
-        if !self.publish.converged.load(Ordering::Relaxed) {
-            return (0, 0, false);
-        }
-        (
-            self.publish.theta_ns.load(Ordering::Relaxed),
-            self.publish.unc_us.load(Ordering::Relaxed),
-            true,
-        )
+        (0, 0, false)
     }
 
     pub fn on_frame(&self, payload: &[u8], _src_conn: usize) {
@@ -1214,8 +1318,8 @@ mod tests {
     }
 
     #[test]
-    fn estimator_converges_on_consistent_samples() {
-        // 对称往返，θ 恒为 0：t1=1000,t2=6000,t3=6000,t4=11000 → θ=0
+    fn estimator_stabilizes_consistent_composite_observation() {
+        // 正反向时延相等且时钟偏移为零：复合观测为 0（不证明一般路径可校准）。
         let mut est = ClockEstimator::new(Arc::new(ClockPublish {
             theta_ns: AtomicI64::new(0),
             unc_us: AtomicU64::new(0),
@@ -1258,8 +1362,8 @@ mod tests {
     }
 
     #[test]
-    fn estimator_estimates_constant_offset() {
-        // 时钟偏移 θ = +1000ns：F-θ 与 B+θ 不对称。
+    fn estimator_tracks_constant_composite_observation() {
+        // 构造稳定的复合观测 -500ns；该值不能区分时钟偏移与路径不对称。
         let mut est = ClockEstimator::new(Arc::new(ClockPublish {
             theta_ns: AtomicI64::new(0),
             unc_us: AtomicU64::new(0),
@@ -1278,9 +1382,9 @@ mod tests {
         }
         est.refresh();
         assert!(est.publish.converged.load(Ordering::Relaxed));
-        // θ = ((t2-t1) - (t4-t3))/2 = (5000 - 6000)/2 = -500。绝对值 < 5000（容差）。
+        // 复合观测 = ((t2-t1) - (t4-t3))/2 = (5000 - 6000)/2 = -500ns。
         let theta = est.publish.theta_ns.load(Ordering::Relaxed);
-        assert_eq!(theta, -500, "θ 应为 -500ns");
+        assert_eq!(theta, -500, "复合观测应为 -500ns");
     }
 
     #[test]
@@ -1295,6 +1399,12 @@ mod tests {
     #[test]
     fn update_recent_ewma_and_mad_semantics() {
         let mut state = RttState {
+            epoch: 1,
+            inbound_seq: DirectionalSequenceTracker::default(),
+            return_seq: DirectionalSequenceTracker::default(),
+            inbound_variation: HashMap::new(),
+            forward_variation: HashMap::new(),
+            reverse_variation: HashMap::new(),
             pending: HashMap::new(),
             decay: HashMap::new(),
             last_decay: HashMap::new(),

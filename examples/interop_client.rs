@@ -17,6 +17,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
+const PROTOCOL_VERSION: i64 = 7;
 const ENC_SALT_SIZE: usize = 8;
 const GCM_TAG_SIZE: usize = 16;
 const CONTROL_KIND_FEC_PARITY: u8 = 0x01;
@@ -626,7 +627,7 @@ fn main() {
     let client_id =
         uuid::Uuid::new_v5(&ns, format!("{}{}", mac.to_lowercase(), psk).as_bytes()).to_string();
     let req = HandshakeReq {
-        protocol_version: 6,
+        protocol_version: PROTOCOL_VERSION,
         client_instance: "interop-probe-instance-00000001".into(),
         conn_id: uuid::Uuid::new_v4().to_string(),
         client_id: client_id.clone(),
@@ -661,9 +662,9 @@ fn main() {
     if !resp.success {
         fail(&format!("handshake rejected: {}", resp.message));
     }
-    if resp.protocol_version != Some(6) || resp.session_epoch.unwrap_or(0) == 0 {
+    if resp.protocol_version != Some(PROTOCOL_VERSION) || resp.session_epoch.unwrap_or(0) == 0 {
         fail(&format!(
-            "server lacks protocol-v6 authenticated key epochs: version={:?} epoch={:?}",
+            "server lacks protocol-v7 authenticated key epochs: version={:?} epoch={:?}",
             resp.protocol_version, resp.session_epoch
         ));
     }

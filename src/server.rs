@@ -1996,7 +1996,7 @@ fn process_plain_frames(
                     // （防御性，绝不因探针断连）。
                     if seq == 0 && crate::clock_offset::is_probe_payload(&data) {
                         if let Some(c_sess) = &sess.client_session {
-                            if crate::rtt_probe::is_rtt_probe_frame(&data) {
+                            if crate::measurement_probe::is_measurement_probe_frame(&data) {
                                 if let Some(r) = c_sess.rtt_probe.lock().as_ref() {
                                     r.on_frame(&data, sess.conn_index);
                                 }
@@ -2306,13 +2306,17 @@ fn flush_outbound(sess: &mut MioSession, close: &mut bool) {
                 sess.pad_record_limit,
             );
             let kind = payload.first().copied().unwrap_or(0);
-            let now_ns = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0);
-            if kind == crate::protocol::CONTROL_KIND_RTT_PROBE {
-                crate::rtt_probe::patch_rtt_probe_send_ts_at(&mut sess.send_buf, start, now_ns);
+            if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_PROBE {
+                let now_ns = crate::rtt_probe::monotonic_ns();
+                crate::measurement_probe::patch_measurement_send_ts_at(&mut sess.send_buf, start, now_ns);
+            } else if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_REPLY {
+                let now_ns = crate::rtt_probe::monotonic_ns();
+                crate::measurement_probe::patch_measurement_reply_ts_at(&mut sess.send_buf, start, now_ns);
             } else if kind == crate::protocol::CONTROL_KIND_CLOCK_PROBE {
+                let now_ns = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
                 crate::clock_offset::patch_clock_offset_send_ts_at(&mut sess.send_buf, start, now_ns);
             }
         }
@@ -3188,12 +3192,6 @@ fn handle_handshake(
                 r.kick();
             }
         }
-        if req.clock_offset {
-            if let Some(c) = c_sess.clock_offset.lock().as_ref() {
-                c.enable();
-                c.kick();
-            }
-        }
     }
 
     // Brutal 速率协商（对齐 Go）。两个方向的预算不能混：server_tx_rate 是
@@ -3256,9 +3254,8 @@ fn handle_handshake(
         brutal_total_rx: server_tx_rate,
         fec: req.fec,
         fec_group: c_sess.fec_enc_k,
-        // Phase 2 接入跨路径探针调度器后改为 req.rtt_probe && 本端支持；
-        // 当前不声明，行为不变。
-        rtt_probe: false,
+        // v7 配对方向性测量帧：仅在客户端请求且本端调度器已建立时启用。
+        rtt_probe: req.rtt_probe,
         clock_offset: false,
         encrypt: core.encrypt,
         enc_algo: response_enc_algo,

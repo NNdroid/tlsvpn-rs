@@ -18,6 +18,25 @@
 //	                  Write 前写入固定偏移）；回包=从探针回显
 
 use crate::protocol::{CONTROL_KIND_RTT_PROBE, CONTROL_KIND_RTT_REPLY};
+use std::sync::OnceLock;
+use std::time::Instant;
+
+// RTT send_ts is echoed to the originating endpoint; a process-local monotonic
+// epoch keeps local RTT immune to wall-clock adjustments.
+static RTT_MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+pub fn monotonic_ns() -> u64 {
+    monotonic_ns_at(Instant::now())
+}
+
+pub fn monotonic_ns_at(now: Instant) -> u64 {
+    let epoch = *RTT_MONOTONIC_EPOCH.get_or_init(|| now);
+    now.checked_duration_since(epoch)
+        .unwrap_or_default()
+        .as_nanos()
+        .max(1)
+        .min(u64::MAX as u128) as u64
+}
 
 pub const RTT_PROBE_WIRE_LEN: usize = 18;
 
