@@ -61,8 +61,9 @@ pub struct DirectionalSequenceSnapshot {
 
 #[derive(Clone, Copy)]
 struct OverflowGap {
+    from: u32,
+    until: u32,
     at: Instant,
-    count: u64,
 }
 
 pub struct DirectionalSequenceTracker {
@@ -117,6 +118,25 @@ impl DirectionalSequenceTracker {
             self.prune();
             return;
         }
+        if let Some(index) = self.overflow_gaps.iter().position(|gap| sequence >= gap.from && sequence <= gap.until) {
+            let gap = self.overflow_gaps.remove(index);
+            if gap.from < sequence {
+                self.overflow_gaps.push(OverflowGap { from: gap.from, until: sequence - 1, at: gap.at });
+            }
+            if sequence < gap.until {
+                self.overflow_gaps.push(OverflowGap { from: sequence + 1, until: gap.until, at: gap.at });
+            }
+            if now.saturating_duration_since(gap.at) <= DIRECTIONAL_REORDER_DEADLINE {
+                self.stats.received += 1;
+                self.stats.reordered += 1;
+            } else {
+                self.stats.lost += 1;
+                self.stats.late += 1;
+            }
+            self.prune();
+            self.seen.insert(sequence);
+            return;
+        }
         if sequence <= self.highest {
             self.stats.late += 1;
             self.seen.insert(sequence);
@@ -125,9 +145,11 @@ impl DirectionalSequenceTracker {
         }
         let gap = sequence - self.highest - 1;
         if gap > DIRECTIONAL_SEQUENCE_HISTORY {
+            let overflow_end = sequence - DIRECTIONAL_SEQUENCE_HISTORY - 1;
             self.overflow_gaps.push(OverflowGap {
+                from: self.highest + 1,
+                until: overflow_end,
                 at: now,
-                count: u64::from(gap - DIRECTIONAL_SEQUENCE_HISTORY),
             });
             let start = sequence - DIRECTIONAL_SEQUENCE_HISTORY;
             for missing in start..sequence { self.missing.insert(missing, now); }
@@ -144,7 +166,7 @@ impl DirectionalSequenceTracker {
         let mut pending_gaps = Vec::with_capacity(self.overflow_gaps.len());
         for gap in self.overflow_gaps.drain(..) {
             if now.saturating_duration_since(gap.at) >= DIRECTIONAL_REORDER_DEADLINE {
-                self.stats.lost += gap.count;
+                self.stats.lost += u64::from(gap.until) - u64::from(gap.from) + 1;
             } else {
                 pending_gaps.push(gap);
             }
@@ -166,7 +188,7 @@ impl DirectionalSequenceTracker {
             self.seen.retain(|seq| *seq >= floor);
         }
         self.stats.pending = self.missing.len() as u64
-            + self.overflow_gaps.iter().map(|gap| gap.count).sum::<u64>();
+            + self.overflow_gaps.iter().map(|gap| u64::from(gap.until) - u64::from(gap.from) + 1).sum::<u64>();
     }
 }
 
