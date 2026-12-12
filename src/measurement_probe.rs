@@ -144,6 +144,13 @@ mod tests {
     }
 
     #[test]
+    fn measurement_identity_rotates_epoch_at_sequence_wrap() {
+        assert_eq!(next_measurement_identity(7, u32::MAX), (8, 1, true));
+        assert_eq!(next_measurement_identity(0, 0), (1, 1, false));
+        assert_eq!(next_measurement_identity(u32::MAX, u32::MAX), (1, 1, true));
+    }
+
+    #[test]
     fn malformed_measurement_frames_are_rejected() {
         let mut frame = Vec::new();
         append_measurement_probe_frame(&mut frame, 1, 1, 0);
