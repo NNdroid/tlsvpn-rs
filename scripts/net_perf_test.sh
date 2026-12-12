@@ -260,6 +260,10 @@ ping_check() {
   # leaves time for TAP/underlay captures and runtime diagnostics on failure.
   # A valid warm-up still requires five replies for consecutive ICMP sequence
   # numbers; the measured 10-packet sample below remains strict (zero loss).
+  # Set an explicit measured-sample deadline as well: without -w, iputils may
+  # finish as soon as the final request is sent, before its reply is processed.
+  # The TAP capture showed the final echo reply on-wire even when ping reported
+  # 9/10 received, so wait for outstanding replies instead of a send-only exit.
   if [[ "$v6" == "v6" ]]; then
     warmup=$(ip netns exec "$NS_CLI" ping -6 -n -i 0.2 -c 30 -W 3 -w 15 "$target" 2>&1) || true
   else
@@ -283,9 +287,9 @@ print(best)
     return
   fi
   if [[ "$v6" == "v6" ]]; then
-    out=$(ip netns exec "$NS_CLI" ping -6 -n -c 10 -i 0.2 -W 3 "$target" 2>&1) || true
+    out=$(ip netns exec "$NS_CLI" ping -6 -n -c 10 -i 0.2 -W 3 -w 8 "$target" 2>&1) || true
   else
-    out=$(ip netns exec "$NS_CLI" ping -n -c 10 -i 0.2 -W 3 "$target" 2>&1) || true
+    out=$(ip netns exec "$NS_CLI" ping -n -c 10 -i 0.2 -W 3 -w 8 "$target" 2>&1) || true
   fi
   loss=$(echo "$out" | grep -oE '[0-9]+(\.[0-9]+)?% packet loss' | grep -oE '^[0-9]+(\.[0-9]+)?')
   avg=$(echo "$out" | grep -oE '= [0-9.]+/[0-9.]+/[0-9.]+' | head -1 | cut -d/ -f2)
