@@ -460,11 +460,13 @@ impl RttProbeScheduler {
         let Some(b) = (self.resolve)(src_conn) else {
             return;
         };
-        state.nonce = state.nonce.wrapping_add(1);
-        if state.nonce == 0 {
-            state.nonce = state.nonce.wrapping_add(1);
+        let (epoch, nonce, rolled) =
+            crate::measurement_probe::next_measurement_identity(state.epoch, state.nonce);
+        state.epoch = epoch;
+        state.nonce = nonce;
+        if rolled {
+            state.pending.clear();
         }
-        let nonce = state.nonce;
         state.pending.insert(
             nonce,
             PendingProbe {
