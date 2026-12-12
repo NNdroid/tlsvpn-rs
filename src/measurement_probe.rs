@@ -6,6 +6,18 @@
 
 use crate::protocol::{CONTROL_KIND_MEASUREMENT_PROBE, CONTROL_KIND_MEASUREMENT_REPLY};
 
+/// Advance the per-session 32-bit sequence; rotate epoch on wrap.
+pub fn next_measurement_identity(mut epoch: u32, sequence: u32) -> (u32, u32, bool) {
+    if epoch == 0 {
+        epoch = 1;
+    }
+    if sequence == u32::MAX {
+        epoch = epoch.wrapping_add(1).max(1);
+        return (epoch, 1, true);
+    }
+    (epoch, sequence + 1, false)
+}
+
 pub const MEASUREMENT_PROBE_WIRE_LEN: usize = 38;
 const OFF_KIND: usize = 0;
 const OFF_FLAGS: usize = 1;
