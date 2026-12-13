@@ -383,8 +383,9 @@ scheduler_diag() {
   if [[ "$direction" == "upload" ]]; then role="client"; else role="server"; fi
 
   ip netns exec "$([[ "$role" == client ]] && echo "$NS_CLI" || echo "$NS_SRV")" \
-    python3 - "$PERF_CONNS" "$role" "$samples_file" <<'PY'
+    PYTHONPATH="$(dirname "$PERF_METRICS_SCRIPT")" python3 - "$PERF_CONNS" "$role" "$samples_file" <<'PY'
 import json, sys
+from perf_metrics import scheduler_active_windows
 want, role, path = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 raw = []
 with open(path, encoding="utf-8") as f:
@@ -419,38 +420,9 @@ for item in samples[1:]:
     if progressed >= real_payload:
         for key in ordered:
             active_during[key] = active_during[key] or bool(sample[key]["active"])
-# Preserve the strict any-active gate, but report how long each path was
-# continuously marked active and how many bytes it received during that run.
-# This distinguishes sustained starvation from a brief active-set transition.
-active_windows = {}
-for key in ordered:
-    runs = []
-    start = None
-    for index, item in enumerate(samples):
-        if item["paths"][key]["active"]:
-            if start is None:
-                start = index
-        elif start is not None:
-            end = index - 1
-            runs.append((
-                float(samples[end]["sampled_at"]) - float(samples[start]["sampled_at"]),
-                max(0, int(samples[end]["paths"][key]["assigned"]) -
-                    int(samples[start]["paths"][key]["assigned"])),
-            ))
-            start = None
-    if start is not None:
-        end = len(samples) - 1
-        runs.append((
-            float(samples[end]["sampled_at"]) - float(samples[start]["sampled_at"]),
-            max(0, int(samples[end]["paths"][key]["assigned"]) -
-                int(samples[start]["paths"][key]["assigned"])),
-        ))
-    longest = max(runs, default=(0.0, 0), key=lambda run: run[0])
-    active_windows[key] = {
-        "active_samples": sum(bool(item["paths"][key]["active"]) for item in samples),
-        "longest_active_s": round(longest[0], 3),
-        "assigned_in_longest_active": longest[1],
-    }
+# Break active windows across missing API snapshots; a polling gap cannot prove
+# that the scheduler kept a path active continuously during the unknown interval.
+active_windows = scheduler_active_windows(samples, ordered, max_gap_s=0.20)
 participating = [key for key in ordered if assigned[key] >= real_payload]
 # The active flag is a scheduler snapshot, not a promise that a path receives
 # payload immediately. During adaptive set transitions a path can remain
