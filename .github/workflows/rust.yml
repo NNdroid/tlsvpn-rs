@@ -36,6 +36,7 @@ jobs:
         python3 -m unittest discover -s tests -p 'test_perf_metrics.py'
         python3 -m unittest discover -s tests -p 'test_latency_metrics.py'
         python3 -m unittest discover -s tests -p 'test_perf_flame.py'
+        python3 -m unittest discover -s scripts -p 'test_scheduler_metrics.py'
         cargo test --features alloc-profile --bin tlsvpn
 
     - name: Check Linux ARM64 dataplane
