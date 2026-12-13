@@ -109,3 +109,14 @@ def scheduler_active_windows(samples, ordered, max_gap_s=0.20):
             "assigned_in_longest_active": longest[1],
         }
     return result
+
+
+
+def scheduler_starved_paths(assigned, active_windows, real_payload=1 << 20,
+                            min_active_s=1.5):
+    """Identify sustained active paths that received less than real payload."""
+    return [
+        key for key, window in active_windows.items()
+        if window["longest_active_s"] >= min_active_s
+        and assigned.get(key, 0) < real_payload
+    ]
