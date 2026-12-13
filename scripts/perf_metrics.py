@@ -58,3 +58,54 @@ if __name__ == "__main__":
         print("VPN_METRICS " + json.dumps(summarize(before, current, os.sysconf("SC_CLK_TCK"), direction)))
     else:
         raise ValueError("expected start or finish")
+
+
+def scheduler_active_windows(samples, ordered, max_gap_s=0.20):
+    """Return sustained active windows, breaking continuity across missing samples.
+
+    The scheduler sampler targets 50ms intervals. A gap above 200ms means at
+    least one polling interval was missed; it must not be counted as continuous
+    active time because the scheduler state during that interval is unknown.
+    """
+    result = {}
+    for key in ordered:
+        runs = []
+        start = None
+        previous = None
+
+        def close(end):
+            if start is None or end is None:
+                return
+            runs.append((
+                max(0.0, float(samples[end]["sampled_at"]) -
+                    float(samples[start]["sampled_at"])),
+                max(0, int(samples[end]["paths"][key]["assigned"]) -
+                    int(samples[start]["paths"][key]["assigned"])),
+            ))
+
+        for index, item in enumerate(samples):
+            if previous is not None:
+                gap = (float(item["sampled_at"]) -
+                       float(samples[previous]["sampled_at"]))
+                if gap > max_gap_s:
+                    close(previous)
+                    start = None
+
+            if bool(item["paths"][key]["active"]):
+                if start is None:
+                    start = index
+            elif start is not None:
+                close(previous if previous is not None else index)
+                start = None
+            previous = index
+
+        if start is not None:
+            close(len(samples) - 1)
+
+        longest = max(runs, default=(0.0, 0), key=lambda run: run[0])
+        result[key] = {
+            "active_samples": sum(bool(item["paths"][key]["active"]) for item in samples),
+            "longest_active_s": round(longest[0], 3),
+            "assigned_in_longest_active": longest[1],
+        }
+    return result
