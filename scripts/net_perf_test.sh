@@ -383,7 +383,7 @@ scheduler_diag() {
   if [[ "$direction" == "upload" ]]; then role="client"; else role="server"; fi
 
   ip netns exec "$([[ "$role" == client ]] && echo "$NS_CLI" || echo "$NS_SRV")" \
-    PYTHONPATH="$(dirname "$PERF_METRICS_SCRIPT")" python3 - "$PERF_CONNS" "$role" "$samples_file" <<'PY'
+    env PYTHONPATH="$(dirname "$PERF_METRICS_SCRIPT")" python3 - "$PERF_CONNS" "$role" "$samples_file" <<'PY'
 import json, sys
 from perf_metrics import scheduler_active_windows, scheduler_starved_paths
 want, role, path = int(sys.argv[1]), sys.argv[2], sys.argv[3]
