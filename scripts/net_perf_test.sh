@@ -385,7 +385,7 @@ scheduler_diag() {
   ip netns exec "$([[ "$role" == client ]] && echo "$NS_CLI" || echo "$NS_SRV")" \
     PYTHONPATH="$(dirname "$PERF_METRICS_SCRIPT")" python3 - "$PERF_CONNS" "$role" "$samples_file" <<'PY'
 import json, sys
-from perf_metrics import scheduler_active_windows
+from perf_metrics import scheduler_active_windows, scheduler_starved_paths
 want, role, path = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 raw = []
 with open(path, encoding="utf-8") as f:
@@ -433,7 +433,7 @@ active_during = {
     key: active_windows[key]["longest_active_s"] >= 1.5
     for key in ordered
 }
-starved = [key for key in ordered if active_during[key] and assigned[key] < real_payload]
+starved = scheduler_starved_paths(assigned, active_windows, real_payload, min_active_s=1.5)
 total = sum(assigned.values())
 print(f"[netperf] scheduler load-sample {role}: samples={len(samples)} assigned_delta={assigned} active_during={active_during} active_windows={active_windows} participating={participating}")
 if total <= 0:
