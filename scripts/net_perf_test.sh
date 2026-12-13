@@ -413,13 +413,6 @@ base = {key: int(first[key]["assigned"]) for key in ordered}
 final = {key: int(last[key]["assigned"]) for key in ordered}
 assigned = {key: max(0, final[key] - base[key]) for key in ordered}
 real_payload = 1 << 20
-active_during = {key: False for key in ordered}
-for item in samples[1:]:
-    sample = item["paths"]
-    progressed = sum(max(0, int(sample[key]["assigned"]) - base[key]) for key in ordered)
-    if progressed >= real_payload:
-        for key in ordered:
-            active_during[key] = active_during[key] or bool(sample[key]["active"])
 # Break active windows across missing API snapshots; a polling gap cannot prove
 # that the scheduler kept a path active continuously during the unknown interval.
 active_windows = scheduler_active_windows(samples, ordered, max_gap_s=0.20)
