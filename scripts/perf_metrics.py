@@ -114,9 +114,14 @@ def scheduler_active_windows(samples, ordered, max_gap_s=0.20):
 
 def scheduler_starved_paths(assigned, active_windows, real_payload=1 << 20,
                             min_active_s=1.5):
-    """Identify sustained active paths that received less than real payload."""
+    """Identify sustained active windows that received less than real payload.
+
+    Use bytes assigned during the longest continuous active window, not the
+    whole transfer: payload sent before or after that window must not hide an
+    active-but-idle interval.
+    """
     return [
         key for key, window in active_windows.items()
         if window["longest_active_s"] >= min_active_s
-        and assigned.get(key, 0) < real_payload
+        and window.get("assigned_in_longest_active", assigned.get(key, 0)) < real_payload
     ]
