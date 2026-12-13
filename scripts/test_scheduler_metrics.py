@@ -26,10 +26,8 @@ class SchedulerActiveWindowTests(unittest.TestCase):
 
     def test_sustained_active_but_idle_path_is_starved(self):
         samples = [
-            snapshot(0.0, True, 0),
-            snapshot(0.5, True, 0),
-            snapshot(1.0, True, 0),
-            snapshot(1.5, True, 0),
+            snapshot(index * 0.05, True, 0)
+            for index in range(31)
         ]
         windows = scheduler_active_windows(samples, ["path-a"])
         self.assertEqual(windows["path-a"]["longest_active_s"], 1.5)
@@ -55,10 +53,8 @@ class SchedulerActiveWindowTests(unittest.TestCase):
 
     def test_sustained_active_path_with_payload_is_not_starved(self):
         samples = [
-            snapshot(0.0, True, 0),
-            snapshot(0.5, True, 1 << 20),
-            snapshot(1.0, True, 2 << 20),
-            snapshot(1.5, True, 3 << 20),
+            snapshot(index * 0.05, True, index * (100 << 10))
+            for index in range(31)
         ]
         windows = scheduler_active_windows(samples, ["path-a"])
         self.assertEqual(
