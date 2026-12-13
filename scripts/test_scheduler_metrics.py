@@ -15,11 +15,9 @@ def snapshot(at, active, assigned):
 class SchedulerActiveWindowTests(unittest.TestCase):
     def test_transient_active_window_below_threshold_is_not_starved(self):
         samples = [
-            snapshot(0.0, True, 0),
-            snapshot(0.45, True, 100),
-            snapshot(0.90, True, 200),
-            snapshot(0.95, False, 200),
-        ]
+            snapshot(index * 0.05, True, index * 100)
+            for index in range(19)
+        ] + [snapshot(0.95, False, 1800)]
         windows = scheduler_active_windows(samples, ["path-a"])
         self.assertEqual(windows["path-a"]["longest_active_s"], 0.9)
         self.assertEqual(
