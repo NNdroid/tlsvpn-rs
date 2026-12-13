@@ -51,6 +51,19 @@ class SchedulerActiveWindowTests(unittest.TestCase):
             scheduler_starved_paths({"path-a": 500}, windows), []
         )
 
+    def test_payload_outside_active_window_does_not_hide_starvation(self):
+        samples = [
+            snapshot(index * 0.05, True, 0)
+            for index in range(31)
+        ]
+        # Payload arrives only after the sustained active window has ended.
+        samples.append(snapshot(1.55, False, 3 << 20))
+        windows = scheduler_active_windows(samples, ["path-a"])
+        self.assertEqual(windows["path-a"]["assigned_in_longest_active"], 0)
+        self.assertEqual(
+            scheduler_starved_paths({"path-a": 3 << 20}, windows), ["path-a"]
+        )
+
     def test_sustained_active_path_with_payload_is_not_starved(self):
         samples = [
             snapshot(index * 0.05, True, index * (100 << 10))
