@@ -19,7 +19,7 @@ fn real_tap_exercises_adaptive_multipath_and_enforces_utilization() {
         r#".get("active""#,
         "real_payload = 1 << 20",
         "if not participating:",
-        "active_during[key] and assigned[key] < real_payload",
+        "starved = scheduler_starved_paths(assigned, active_windows, real_payload, min_active_s=1.5)",
         "samples_file",
         "scheduler load-sample",
         r#""sampled_at""#,
