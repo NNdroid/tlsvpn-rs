@@ -11,6 +11,7 @@ use std::fs;
 #[test]
 fn real_tap_exercises_adaptive_multipath_and_enforces_utilization() {
     let script = fs::read_to_string("scripts/net_perf_test.sh").expect("read net_perf_test.sh");
+    let metrics = fs::read_to_string("scripts/perf_metrics.py").expect("read perf_metrics.py");
     for marker in [
         r#"PERF_CONNS="${PERF_CONNS:-4}""#,
         r#"\"conns\": $PERF_CONNS"#,
@@ -46,8 +47,13 @@ fn real_tap_exercises_adaptive_multipath_and_enforces_utilization() {
         r#"tcpdump -i "$dev""#,
         "{client,server}-{tap,underlay}.log",
     ] {
+        let source = if marker == r#""assigned_in_longest_active""# {
+            &metrics
+        } else {
+            &script
+        };
         assert!(
-            script.contains(marker),
+            source.contains(marker),
             "net-perf adaptive gate missing {marker:?}"
         );
     }
