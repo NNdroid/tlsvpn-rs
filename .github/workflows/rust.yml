@@ -332,7 +332,7 @@ jobs:
       uses: actions/checkout@v4
       with:
         repository: NNdroid/tlsvpn
-        ref: 73966fed9abd213632726b468554f6e6a529c5ef
+        ref: b21037984651c10d0ab42283e49f7a1d65b59c84
         path: go-diag
 
     - name: Build and run Go RX delivery diagnostics (4 paths)
