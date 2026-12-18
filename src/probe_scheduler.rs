@@ -1026,7 +1026,6 @@ pub struct ClockOffsetScheduler {
     kick_tx: Sender<()>,
     replies_tx: Sender<ClockFrame>,
     stop_tx: Sender<()>,
-    publish: Arc<ClockPublish>,
 }
 
 struct ClockState {
@@ -1056,7 +1055,6 @@ impl ClockOffsetScheduler {
             kick_tx,
             replies_tx,
             stop_tx,
-            publish: publish.clone(),
         };
         let state = ClockState {
             pending: HashMap::with_capacity(16),
