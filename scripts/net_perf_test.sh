@@ -559,10 +559,22 @@ while True:
             if conn_id in paths:
                 paths = {}
                 break
-            paths[conn_id] = {
+            path = {
                 "assigned": assigned_bytes,
                 "active": active,
             }
+            # Preserve the scheduler inputs that explain why an active path
+            # receives little traffic; failure artifacts must distinguish a
+            # low measured capacity from stale RTT/rate/health feedback.
+            for key in (
+                "queued_bytes", "rate_mbps", "deliver_rate_mbps", "eta_us",
+                "min_rtt_us", "eff_rtt_us", "retrans_delta",
+                "probe_timeout_streak", "stalled", "fwd_oneway_us",
+                "ret_oneway_us", "tx_delay_variation_ewma_ns",
+            ):
+                if key in scheduler:
+                    path[key] = scheduler[key]
+            paths[conn_id] = path
         # A complete, uniquely keyed snapshot is required; array order is not identity.
         if len(paths) == want:
             print(json.dumps({"sampled_at": time.monotonic(), "paths": paths}, separators=(",", ":")), flush=True)
