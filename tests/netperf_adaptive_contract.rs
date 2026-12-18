@@ -55,6 +55,10 @@ fn real_tap_exercises_adaptive_multipath_and_enforces_utilization() {
         "PERF_DIAG_DIR",
         "loss_pct",
         "p95_ms",
+        "deliver_rate_mbps",
+        "eff_rtt_us",
+        "probe_timeout_streak",
+        "queued_bytes",
         "persist_perf_failure \"$direction\" \"$scheduler_samples\"",
     ] {
         let source = if marker == r#""assigned_in_longest_active""# {
