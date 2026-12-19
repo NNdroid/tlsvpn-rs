@@ -1653,7 +1653,36 @@ fn worker_loop(
                 && !sess.tls.wants_write()
             {
                 sess.send_buf.clear();
-                append_padded_frame_with_limit(
+    // 控制帧优先：先排空有界探针队列，再拉取数据批次，避免持续数据流推迟 RTT/时钟探针。
+    // 队列容量固定为 33；本轮最多处理当前已排队的控制帧，随后进入数据批次。
+// 排空跨路径探针帧（RTT/时钟偏移，seq==0 控制帧）：与数据帧同批写出，探针在
+    // Write 前 patch send_ts（固定偏移）。对齐 Go writeProbe。
+    if let Some(probe_rx) = &sess.probe_rx {
+        while let Ok(payload) = probe_rx.try_recv() {
+            let start = sess.send_buf.len();
+            append_padded_frame_with_limit(
+                &mut sess.send_buf,
+                0,
+                &payload,
+                None,
+                sess.pad_record_limit,
+            );
+            let kind = payload.first().copied().unwrap_or(0);
+            if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_PROBE {
+                let now_ns = crate::rtt_probe::monotonic_ns();
+                crate::measurement_probe::patch_measurement_send_ts_at(&mut sess.send_buf, start, now_ns);
+            } else if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_REPLY {
+                let now_ns = crate::rtt_probe::monotonic_ns();
+                crate::measurement_probe::patch_measurement_reply_ts_at(&mut sess.send_buf, start, now_ns);
+            } else if kind == crate::protocol::CONTROL_KIND_CLOCK_PROBE {
+                let now_ns = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                crate::clock_offset::patch_clock_offset_send_ts_at(&mut sess.send_buf, start, now_ns);
+            }
+        }
+    }                append_padded_frame_with_limit(
                     &mut sess.send_buf,
                     0,
                     &[],
@@ -2293,34 +2322,7 @@ fn flush_outbound(sess: &mut MioSession, close: &mut bool) {
         pulled = pulled.saturating_add(batch_frames);
     }
     sess.tx_leftover = hit_drain_limit;
-    // 排空跨路径探针帧（RTT/时钟偏移，seq==0 控制帧）：与数据帧同批写出，探针在
-    // Write 前 patch send_ts（固定偏移）。对齐 Go writeProbe。
-    if let Some(probe_rx) = &sess.probe_rx {
-        while let Ok(payload) = probe_rx.try_recv() {
-            let start = sess.send_buf.len();
-            append_padded_frame_with_limit(
-                &mut sess.send_buf,
-                0,
-                &payload,
-                None,
-                sess.pad_record_limit,
-            );
-            let kind = payload.first().copied().unwrap_or(0);
-            if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_PROBE {
-                let now_ns = crate::rtt_probe::monotonic_ns();
-                crate::measurement_probe::patch_measurement_send_ts_at(&mut sess.send_buf, start, now_ns);
-            } else if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_REPLY {
-                let now_ns = crate::rtt_probe::monotonic_ns();
-                crate::measurement_probe::patch_measurement_reply_ts_at(&mut sess.send_buf, start, now_ns);
-            } else if kind == crate::protocol::CONTROL_KIND_CLOCK_PROBE {
-                let now_ns = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0);
-                crate::clock_offset::patch_clock_offset_send_ts_at(&mut sess.send_buf, start, now_ns);
-            }
-        }
-    }
+    
     let pad_bytes_batch = if pulled != 0 {
         pad_stream_batch_tail(&mut sess.send_buf, last_frame_start, sess.pad_record_limit)
     } else {
