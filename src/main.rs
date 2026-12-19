@@ -1204,8 +1204,8 @@ mod tests {
         let path = dir.join(format!("tlsvpn-brutal-rates-{}.json", std::process::id()));
 
         let omitted = GO_CLIENT_CONFIG
-            .replace(",\\n  \"brutal_up\": 100", "")
-            .replace(",\\n  \"brutal_down\": 500", "");
+            .replace(",\n  \"brutal_up\": 100", "")
+            .replace(",\n  \"brutal_down\": 500", "");
         std::fs::write(&path, &omitted).unwrap();
         let args = load_config_file(path.to_str().unwrap()).unwrap();
         assert_eq!(args.brutal_up, 100);
