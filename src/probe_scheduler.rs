@@ -691,9 +691,13 @@ impl RttProbeScheduler {
         // 时钟回拨（Instant 单调不会发生，但保留 saturating 语义）不做慢升。
         let mut cur = cur;
         if !elapsed.is_zero() {
-            cur = cur.saturating_add(
-                (elapsed.as_nanos() as u64) / 1_000_000_000 * RTT_PROBE_DECAY_PER_SEC_NS,
-            );
+            // Keep fractional seconds: probe updates normally arrive every
+            // 250–750ms, so integer-dividing elapsed first would freeze the floor.
+            let increment = elapsed
+                .as_nanos()
+                .saturating_mul(RTT_PROBE_DECAY_PER_SEC_NS as u128)
+                / 1_000_000_000u128;
+            cur = cur.saturating_add(increment.min(u64::MAX as u128) as u64);
         }
         if sample_ns < cur {
             cur = sample_ns;
@@ -1278,6 +1282,17 @@ mod tests {
             assert!(d >= Duration::from_millis(50), "下限 50ms");
             assert!(d <= Duration::from_millis(750), "上限 base+jitter");
         }
+    }
+
+    #[test]
+    fn probe_decay_accumulates_subsecond_fractions() {
+        let elapsed = Duration::from_millis(250);
+        let increment = elapsed
+            .as_nanos()
+            .saturating_mul(RTT_PROBE_DECAY_PER_SEC_NS as u128)
+            / 1_000_000_000u128;
+        assert_eq!(increment, 125_000);
+        assert_eq!(increment * 4, 500_000);
     }
 
     #[test]
