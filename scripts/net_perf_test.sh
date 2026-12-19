@@ -260,7 +260,7 @@ ping_check() {
   # can otherwise race ARP: the client reports Destination Host Unreachable
   # while the server's ARP reply is still in flight. This is setup convergence,
   # not ICMP loss. The measured 10-packet sample below remains strict (0% loss).
-  for attempt in 1 2 3 4 5 6; do
+  for attempt in $(seq 1 12); do
     if [[ "$v6" == "v6" ]]; then
       preflight=$(ip netns exec "$NS_CLI" ping -6 -n -c 1 -W 1 "$target" 2>&1) || true
     else
@@ -270,7 +270,7 @@ ping_check() {
       preflight_ok=1
       break
     fi
-    sleep 0.25
+    sleep 0.5
   done
   if [[ "$preflight_ok" -ne 1 ]]; then
     log "ping $label neighbor preflight did not receive an Echo Reply; continuing with strict warm-up for full diagnostics"
