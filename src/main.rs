@@ -1199,6 +1199,37 @@ mod tests {
 "#;
 
     #[test]
+    fn brutal_rates_distinguish_missing_from_explicit_zero() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("tlsvpn-brutal-rates-{}.json", std::process::id()));
+
+        let omitted = GO_CLIENT_CONFIG
+            .replace(",\\n  \"brutal_up\": 100", "")
+            .replace(",\\n  \"brutal_down\": 500", "");
+        std::fs::write(&path, &omitted).unwrap();
+        let args = load_config_file(path.to_str().unwrap()).unwrap();
+        assert_eq!(args.brutal_up, 100);
+        assert_eq!(args.brutal_down, 500);
+
+        let explicit_zero = GO_CLIENT_CONFIG
+            .replace("\"brutal_up\": 100", "\"brutal_up\": 0")
+            .replace("\"brutal_down\": 500", "\"brutal_down\": 0");
+        std::fs::write(&path, &explicit_zero).unwrap();
+        let args = load_config_file(path.to_str().unwrap()).unwrap();
+        assert_eq!(args.brutal_up, 0);
+        assert_eq!(args.brutal_down, 0);
+
+        let mixed = GO_CLIENT_CONFIG
+            .replace("\"brutal_up\": 100", "\"brutal_up\": 0")
+            .replace("\"brutal_down\": 500", "\"brutal_down\": 250");
+        std::fs::write(&path, &mixed).unwrap();
+        let args = load_config_file(path.to_str().unwrap()).unwrap();
+        assert_eq!(args.brutal_up, 0);
+        assert_eq!(args.brutal_down, 250);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn go_config_files_parse_verbatim() {
         // Go 的当前配置文件必须能被 Rust 原样读入（含 pad_mode / web.cert /
         // web.key），否则 -c 指向 Go 配置时启动直接失败。
