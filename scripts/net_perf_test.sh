@@ -449,6 +449,29 @@ real_payload = 1 << 20
 # Break active windows across missing API snapshots; a polling gap cannot prove
 # that the scheduler kept a path active continuously during the unknown interval.
 active_windows = scheduler_active_windows(samples, ordered, max_gap_s=0.20)
+# Emit per-path scheduler inputs over the sustained-active window. The assigned
+# byte delta alone cannot distinguish a legitimately low-capacity path from a
+# stale/incorrect capacity estimate or a queue/health feedback loop.
+for key in ordered:
+    active_rows = [item["paths"][key] for item in samples if item["paths"][key].get("active") is True]
+    def numeric(name):
+        values = [row.get(name) for row in active_rows]
+        return [float(v) for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    summary = {}
+    for name in ("rate_mbps", "deliver_rate_mbps", "queued_bytes", "eta_us",
+                 "min_rtt_us", "eff_rtt_us", "retrans_delta", "probe_timeout_streak",
+                 "ret_congest_us", "peer_probe_loss_ppm", "reply_probe_loss_ppm"):
+        values = numeric(name)
+        if values:
+            values.sort()
+            summary[name] = {
+                "min": round(values[0], 3),
+                "median": round(values[len(values) // 2], 3),
+                "max": round(values[-1], 3),
+            }
+    print(f"[netperf] scheduler path {key}: active_samples={len(active_rows)} "
+          f"longest_active_s={active_windows[key]['longest_active_s']:.3f} "
+          f"assigned_delta={assigned.get(key, 0)} inputs={json.dumps(summary, sort_keys=True)}")
 participating = [key for key in ordered if assigned[key] >= real_payload]
 # The active flag is a scheduler snapshot, not a promise that a path receives
 # payload immediately. During adaptive set transitions a path can remain
