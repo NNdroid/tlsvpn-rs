@@ -2001,7 +2001,7 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
         Arc::new(mio::Waker::new(poll.registry(), TOKEN_WAKE).expect("Waker init"));
     let rtt_cache = Arc::new(AtomicU32::new(50000));
     let (tx, rx) = bounded(1024);
-    // 跨路径探针投递通道（cap 8，对齐 Go backend.probeCh）。发送循环在下方排空。
+    // 跨路径探针投递通道（cap 33）。发送循环在下方排空。
     let (probe_tx, probe_rx) = bounded(33);
     let backend = Arc::new(Backend {
         fec_fence_gen: std::sync::atomic::AtomicU64::new(0),
