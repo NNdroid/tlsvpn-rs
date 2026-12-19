@@ -198,6 +198,10 @@ pub struct SchedulerBackendState {
     pub reply_probe_reordered: AtomicU64,
     pub reply_probe_late: AtomicU64,
     pub reply_probe_pending: AtomicU64,
+    // Local bounded probe-channel admission failures, separated by direction.
+    // These are not network loss: they identify probes dropped before TLS enqueue.
+    pub probe_request_enqueue_rejects: AtomicU64,
+    pub probe_reply_enqueue_rejects: AtomicU64,
     // 最近一次探针重算的 Unix 毫秒时刻（对齐 Go probeUpdatedAt；0=未收敛）。
     pub probe_updated_at: AtomicU64,
     // 双向时钟偏移 θ（ns，客户端视角相对服务端）+ 不确定度 U（µs）+ 是否可信。
@@ -300,6 +304,8 @@ impl Default for SchedulerBackendState {
             reply_probe_reordered: AtomicU64::new(0),
             reply_probe_late: AtomicU64::new(0),
             reply_probe_pending: AtomicU64::new(0),
+            probe_request_enqueue_rejects: AtomicU64::new(0),
+            probe_reply_enqueue_rejects: AtomicU64::new(0),
             probe_updated_at: AtomicU64::new(0),
             clock_offset_ns: AtomicI64::new(0),
             clock_offset_unc_us: AtomicU64::new(0),
@@ -576,6 +582,8 @@ impl SchedulerBackendState {
             reply_probe_reordered: self.reply_probe_reordered.load(Ordering::Relaxed),
             reply_probe_late: self.reply_probe_late.load(Ordering::Relaxed),
             reply_probe_pending: self.reply_probe_pending.load(Ordering::Relaxed),
+            probe_request_enqueue_rejects: self.probe_request_enqueue_rejects.load(Ordering::Relaxed),
+            probe_reply_enqueue_rejects: self.probe_reply_enqueue_rejects.load(Ordering::Relaxed),
             min_rtt_us: if unknown { 0 } else { min_rtt as u64 },
             eff_rtt_us: self.eff_rtt_us.load(Ordering::Relaxed) as u64,
             probe_timeout_streak: self.probe_timeout_streak.load(Ordering::Relaxed),
@@ -668,6 +676,10 @@ pub struct SchedulerSnapshot {
     pub reply_probe_late: u64,
     #[serde(skip_serializing_if = "is_zero")]
     pub reply_probe_pending: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub probe_request_enqueue_rejects: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub probe_reply_enqueue_rejects: u64,
     #[serde(skip_serializing_if = "is_zero")]
     pub min_rtt_us: u64,
     /// 有效内核 RTT（decayed-min 地板）；0=未建立（回退 min_rtt/SRTT）。与
