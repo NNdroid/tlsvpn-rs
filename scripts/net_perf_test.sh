@@ -266,7 +266,7 @@ ping_check() {
     else
       preflight=$(ip netns exec "$NS_CLI" ping -n -c 1 -W 1 "$target" 2>&1) || true
     fi
-    if printf '%s\\n' "$preflight" | grep -Eq '\\bbytes from\\b'; then
+    if printf '%s\n' "$preflight" | grep -Eq '\bbytes from\b'; then
       preflight_ok=1
       break
     fi
