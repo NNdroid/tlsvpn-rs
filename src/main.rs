@@ -152,8 +152,8 @@ struct ConfigFile {
     pad_mode: String,
     socks5: String,
     brutal: bool,
-    brutal_up: u64,
-    brutal_down: u64,
+    brutal_up: Option<u64>,
+    brutal_down: Option<u64>,
     #[serde(default)]
     traffic_days: i64,
     #[serde(default)]
@@ -357,16 +357,9 @@ fn load_config_file(path: &str) -> Result<Args, String> {
         // 否则 0 会被当成合法 MTU 传给 TAP 设备
         mtu: if cfg.mtu == 0 { 1500 } else { cfg.mtu },
         brutal: cfg.brutal,
-        brutal_up: if cfg.brutal_up == 0 {
-            100
-        } else {
-            cfg.brutal_up
-        },
-        brutal_down: if cfg.brutal_down == 0 {
-            500
-        } else {
-            cfg.brutal_down
-        },
+        // Option distinguishes an omitted field (default) from explicit 0 (unlimited).
+        brutal_up: cfg.brutal_up.unwrap_or(100),
+        brutal_down: cfg.brutal_down.unwrap_or(500),
         traffic_days: if cfg.traffic_days == 0 {
             30
         } else {
