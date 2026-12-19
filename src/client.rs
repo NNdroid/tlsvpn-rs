@@ -2425,6 +2425,8 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
         // ---- 上行：端口唤醒时拉帧成批发送 ----
         let ic_tx_ref = ic_tx.as_deref();
         send_buf.clear();
+        let mut probe_patch_offsets = [(0usize, 0u8); 33];
+        let mut probe_patch_count = 0usize;
         // 控制帧优先：先排空有界探针队列，再拉取数据批次，避免持续数据流推迟 RTT/时钟探针。
         // 队列容量固定为 33；本轮最多处理当前已排队的控制帧，随后进入数据批次。
         // 排空跨路径探针帧（RTT/时钟偏移，seq==0 控制帧）：与数据帧同批写出，
@@ -2436,19 +2438,8 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
             let start = send_buf.len();
             append_padded_frame_with_limit(&mut send_buf, 0, &payload, None, pad_record_limit);
             let kind = payload.first().copied().unwrap_or(0);
-            if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_PROBE {
-                let now_ns = crate::rtt_probe::monotonic_ns();
-                crate::measurement_probe::patch_measurement_send_ts_at(&mut send_buf, start, now_ns);
-            } else if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_REPLY {
-                let now_ns = crate::rtt_probe::monotonic_ns();
-                crate::measurement_probe::patch_measurement_reply_ts_at(&mut send_buf, start, now_ns);
-            } else if kind == crate::protocol::CONTROL_KIND_CLOCK_PROBE {
-                let now_ns = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0);
-                crate::clock_offset::patch_clock_offset_send_ts_at(&mut send_buf, start, now_ns);
-            }
+            probe_patch_offsets[probe_patch_count] = (start, kind);
+            probe_patch_count += 1;
         }
         let mut tx_packets_batch = 0u64;
         let mut written_batch = TxFrameTotals::default();
@@ -2511,6 +2502,20 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
             // 见 SchedulerBackendState::note_capacity_sample）。加密写与下面的
             // write_tls 冲刷循环逐段累计，入 note_write 窗口；WouldBlock 立即
             // 返回耗时≈0，无害。
+            // Patch timestamps only after data batching/padding, immediately before TLS enqueue.
+            for &(start, kind) in &probe_patch_offsets[..probe_patch_count] {
+                if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_PROBE {
+                    crate::measurement_probe::patch_measurement_send_ts_at(&mut send_buf, start, crate::rtt_probe::monotonic_ns());
+                } else if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_REPLY {
+                    crate::measurement_probe::patch_measurement_reply_ts_at(&mut send_buf, start, crate::rtt_probe::monotonic_ns());
+                } else if kind == crate::protocol::CONTROL_KIND_CLOCK_PROBE {
+                    let now_ns = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or(0);
+                    crate::clock_offset::patch_clock_offset_send_ts_at(&mut send_buf, start, now_ns);
+                }
+            }
             let w_start = Instant::now();
             if let Err(e) = tls.writer().write_all(&send_buf) {
                 close_reason = format!("tls plaintext writer failed: {e}");
