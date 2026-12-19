@@ -480,7 +480,8 @@ for key in ordered:
     summary = {}
     for name in ("rate_mbps", "deliver_rate_mbps", "queued_bytes", "eta_us",
                  "min_rtt_us", "eff_rtt_us", "retrans_delta", "probe_timeout_streak",
-                 "ret_congest_us", "peer_probe_loss_ppm", "reply_probe_loss_ppm"):
+                 "ret_congest_us", "peer_probe_loss_ppm", "reply_probe_loss_ppm",
+                 "probe_request_enqueue_rejects", "probe_reply_enqueue_rejects"):
         values = numeric(name)
         if values:
             values.sort()
@@ -615,6 +616,7 @@ while True:
                 "probe_timeout_streak", "retrans_delta", "ret_congest_us",
                 "peer_probe_loss_ppm", "reply_probe_loss_ppm",
                 "peer_probe_pending", "reply_probe_pending",
+                "probe_request_enqueue_rejects", "probe_reply_enqueue_rejects",
                 "stalled", "fwd_oneway_us", "ret_oneway_us",
                 "tx_delay_variation_ewma_ns",
                 "rx_probe_delay_variation_ewma_ns",
