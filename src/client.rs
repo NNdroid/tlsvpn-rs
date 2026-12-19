@@ -2427,11 +2427,12 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
         send_buf.clear();
         // 控制帧优先：先排空有界探针队列，再拉取数据批次，避免持续数据流推迟 RTT/时钟探针。
         // 队列容量固定为 33；本轮最多处理当前已排队的控制帧，随后进入数据批次。
-// 排空跨路径探针帧（RTT/时钟偏移，seq==0 控制帧）：与数据帧同批写出，
+        // 排空跨路径探针帧（RTT/时钟偏移，seq==0 控制帧）：与数据帧同批写出，
         // 探针在 Write 前 patch send_ts（固定偏移），即使排队也测得精确发送时刻。
         // 对齐 Go writeProbe（appendPaddedFrame 逐帧随机桶尺寸，与记录/保活同尺寸
         // 分布，消除流量特征）。
-        while let Ok(payload) = probe_rx.try_recv() {
+        for _ in 0..33 {
+            let Ok(payload) = probe_rx.try_recv() else { break; };
             let start = send_buf.len();
             append_padded_frame_with_limit(&mut send_buf, 0, &payload, None, pad_record_limit);
             let kind = payload.first().copied().unwrap_or(0);
