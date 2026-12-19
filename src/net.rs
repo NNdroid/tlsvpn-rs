@@ -1461,7 +1461,7 @@ pub struct Backend {
     pub rtt_cache: Arc<AtomicU32>,
     pub notify: Option<Arc<BackendNotify>>,
     pub scheduler: Arc<SchedulerBackendState>,
-    /// 跨路径探针/回包投递通道（cap 8，对齐 Go backend.probeCh）。发送循环排空，
+    /// 跨路径探针/回包投递通道（cap 33）。发送循环排空，
     /// 读循环经 on_frame 投递回调度器。None = 探针未接线（该连接不参与探针）。
     /// Mutex 包裹以允许 Arc<Backend> 后的延迟设置（服务端握手时才有 connIndex）。
     pub probe_ch: Mutex<Option<Sender<Vec<u8>>>>,
