@@ -254,12 +254,36 @@ route_path_check() {
 # ---------------------------------------------------------------------------
 ping_check() {
   local label="$1" target="$2" v6="$3"
-  local warmup="" warmup_attempt=0 out loss avg
+  local warmup="" warmup_attempt=0 out loss avg preflight="" preflight_ok=0
+  # Resolve the tunnel gateway's L2 neighbor before starting the strict
+  # consecutive-reply warm-up. On a newly created TAP, the first IPv4 probes
+  # can otherwise race ARP: the client reports Destination Host Unreachable
+  # while the server's ARP reply is still in flight. This is setup convergence,
+  # not ICMP loss. The measured 10-packet sample below remains strict (0% loss).
+  for attempt in $(seq 1 12); do
+    if [[ "$v6" == "v6" ]]; then
+      preflight=$(ip netns exec "$NS_CLI" ping -6 -n -c 1 -W 1 "$target" 2>&1) || true
+    else
+      preflight=$(ip netns exec "$NS_CLI" ping -n -c 1 -W 1 "$target" 2>&1) || true
+    fi
+    if printf '%s\n' "$preflight" | grep -Eq '\bbytes from\b'; then
+      preflight_ok=1
+      break
+    fi
+    sleep 0.5
+  done
+  if [[ "$preflight_ok" -ne 1 ]]; then
+    log "ping $label neighbor preflight did not receive an Echo Reply; continuing with strict warm-up for full diagnostics"
+  fi
   # Send the same maximum of 30 probes at 200ms intervals, but do not wait
   # three seconds serially after every lost packet. The 15s overall deadline
   # leaves time for TAP/underlay captures and runtime diagnostics on failure.
   # A valid warm-up still requires five replies for consecutive ICMP sequence
   # numbers; the measured 10-packet sample below remains strict (zero loss).
+  # Set an explicit measured-sample deadline as well: without -w, iputils may
+  # finish as soon as the final request is sent, before its reply is processed.
+  # The TAP capture showed the final echo reply on-wire even when ping reported
+  # 9/10 received, so wait for outstanding replies instead of a send-only exit.
   if [[ "$v6" == "v6" ]]; then
     warmup=$(ip netns exec "$NS_CLI" ping -6 -n -i 0.2 -c 30 -W 3 -w 15 "$target" 2>&1) || true
   else
@@ -267,7 +291,15 @@ ping_check() {
   fi
   warmup_attempt=$(printf '%s\n' "$warmup" | python3 -c '
 import re, sys
-seqs = [int(value) for value in re.findall(r"icmp_seq=(\d+)", sys.stdin.read())]
+seqs = []
+for line in sys.stdin.read().splitlines():
+    # Local errors such as Destination Host Unreachable also contain
+    # icmp_seq=N; only a received Echo Reply proves the gateway answered.
+    if not re.search(r"\bbytes from\b", line):
+        continue
+    match = re.search(r"icmp_seq=(\d+)", line)
+    if match:
+        seqs.append(int(match.group(1)))
 best = streak = 0
 previous = None
 for sequence in seqs:
@@ -277,22 +309,22 @@ for sequence in seqs:
 print(best)
 ')
   if [[ "$warmup_attempt" -lt 5 ]]; then
-    log "ping $label neighbor/scheduler warm-up did not receive five consecutive replies among 30 probes:"
+    log "ping $label warm-up did not receive five consecutive ICMP Echo Replies among 30 probes:"
     echo "$warmup" | sed 's/^/[netperf]     /'
     fail "ping $label ($target): gateway path did not stabilize during warm-up"
     return
   fi
   if [[ "$v6" == "v6" ]]; then
-    out=$(ip netns exec "$NS_CLI" ping -6 -n -c 10 -i 0.2 -W 3 "$target" 2>&1) || true
+    out=$(ip netns exec "$NS_CLI" ping -6 -n -c 10 -i 0.2 -W 3 -w 8 "$target" 2>&1) || true
   else
-    out=$(ip netns exec "$NS_CLI" ping -n -c 10 -i 0.2 -W 3 "$target" 2>&1) || true
+    out=$(ip netns exec "$NS_CLI" ping -n -c 10 -i 0.2 -W 3 -w 8 "$target" 2>&1) || true
   fi
   loss=$(echo "$out" | grep -oE '[0-9]+(\.[0-9]+)?% packet loss' | grep -oE '^[0-9]+(\.[0-9]+)?')
   avg=$(echo "$out" | grep -oE '= [0-9.]+/[0-9.]+/[0-9.]+' | head -1 | cut -d/ -f2)
   if [[ "${loss:-100}" == "0" || "${loss:-100}" == "0.0" ]]; then
     ok "ping $label ($target): 0% loss, avg ${avg:-?} ms (five consecutive warm-up replies)"
   else
-    log "ping $label measured output (neighbor resolved after ${warmup_attempt} consecutive replies):"
+    log "ping $label measured output (warm-up observed ${warmup_attempt} consecutive Echo Replies):"
     echo "$out" | sed 's/^/[netperf]     /'
     fail "ping $label ($target): loss ${loss:-?}%"
   fi
@@ -322,6 +354,39 @@ traceroute_check() {
   else
     fail "traceroute $label: gateway did not answer"
   fi
+}
+
+# Capture per-socket TCP state and qdisc/kernel counters around a multipath
+# transfer. These snapshots are retained only when the sample fails.
+capture_transport_state() {
+  local direction="$1" phase="$2"
+  local role ns tap
+  for role in client server; do
+    if [[ "$role" == client ]]; then ns="$NS_CLI"; tap="$TAP_CLI"; else ns="$NS_SRV"; tap="$TAP_SRV"; fi
+    ip netns exec "$ns" ss -tinm >"$SRV_DIR/${role}-ss-${direction}-${phase}.txt" 2>&1 || true
+    ip netns exec "$ns" tc -s qdisc show dev underlay0 >"$SRV_DIR/${role}-underlay-qdisc-${direction}-${phase}.txt" 2>&1 || true
+    ip netns exec "$ns" tc -s qdisc show dev "$tap" >"$SRV_DIR/${role}-tap-qdisc-${direction}-${phase}.txt" 2>&1 || true
+    ip netns exec "$ns" ip -s link show dev underlay0 >"$SRV_DIR/${role}-underlay-link-${direction}-${phase}.txt" 2>&1 || true
+    ip netns exec "$ns" ip -s link show dev "$tap" >"$SRV_DIR/${role}-tap-link-${direction}-${phase}.txt" 2>&1 || true
+    ip netns exec "$ns" cat /proc/net/snmp >"$SRV_DIR/${role}-snmp-${direction}-${phase}.txt" 2>&1 || true
+    ip netns exec "$ns" cat /proc/net/netstat >"$SRV_DIR/${role}-netstat-${direction}-${phase}.txt" 2>&1 || true
+  done
+}
+
+persist_perf_failure() {
+  local direction="$1" scheduler_samples="$2"
+  [[ -n "${PERF_DIAG_DIR:-}" ]] || return 0
+  mkdir -p "$PERF_DIAG_DIR"
+  local prefix="${PERF_CASE_NAME:-netperf}-${direction}" file
+  for file in "$SRV_DIR"/{client,server}-*-"$direction"-*.txt \
+              "$SRV_DIR"/{client,server}-underlay-"$direction".pcap* \
+              "$SRV_DIR"/*-underlay-"$direction"-tcpdump.log \
+              "$SRV_DIR"/metrics-"$direction".json \
+              "$SRV_DIR"/ping-load-"$direction".log; do
+    [[ -f "$file" ]] || continue
+    cp "$file" "$PERF_DIAG_DIR/$prefix-$(basename "$file")" 2>/dev/null || true
+  done
+  [[ ! -s "$scheduler_samples" ]] || cp "$scheduler_samples" "$PERF_DIAG_DIR/$prefix-scheduler.jsonl"
 }
 
 # ---------------------------------------------------------------------------
@@ -371,8 +436,9 @@ scheduler_diag() {
   if [[ "$direction" == "upload" ]]; then role="client"; else role="server"; fi
 
   ip netns exec "$([[ "$role" == client ]] && echo "$NS_CLI" || echo "$NS_SRV")" \
-    python3 - "$PERF_CONNS" "$role" "$samples_file" <<'PY'
+    env PYTHONPATH="$(dirname "$PERF_METRICS_SCRIPT")" python3 - "$PERF_CONNS" "$role" "$samples_file" <<'PY'
 import json, sys
+from perf_metrics import scheduler_active_windows, scheduler_starved_paths
 want, role, path = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 raw = []
 with open(path, encoding="utf-8") as f:
@@ -400,47 +466,44 @@ base = {key: int(first[key]["assigned"]) for key in ordered}
 final = {key: int(last[key]["assigned"]) for key in ordered}
 assigned = {key: max(0, final[key] - base[key]) for key in ordered}
 real_payload = 1 << 20
-active_during = {key: False for key in ordered}
-for item in samples[1:]:
-    sample = item["paths"]
-    progressed = sum(max(0, int(sample[key]["assigned"]) - base[key]) for key in ordered)
-    if progressed >= real_payload:
-        for key in ordered:
-            active_during[key] = active_during[key] or bool(sample[key]["active"])
-# Preserve the strict any-active gate, but report how long each path was
-# continuously marked active and how many bytes it received during that run.
-# This distinguishes sustained starvation from a brief active-set transition.
-active_windows = {}
+# Break active windows across missing API snapshots; a polling gap cannot prove
+# that the scheduler kept a path active continuously during the unknown interval.
+active_windows = scheduler_active_windows(samples, ordered, max_gap_s=0.20)
+# Emit per-path scheduler inputs over the sustained-active window. The assigned
+# byte delta alone cannot distinguish a legitimately low-capacity path from a
+# stale/incorrect capacity estimate or a queue/health feedback loop.
 for key in ordered:
-    runs = []
-    start = None
-    for index, item in enumerate(samples):
-        if item["paths"][key]["active"]:
-            if start is None:
-                start = index
-        elif start is not None:
-            end = index - 1
-            runs.append((
-                float(samples[end]["sampled_at"]) - float(samples[start]["sampled_at"]),
-                max(0, int(samples[end]["paths"][key]["assigned"]) -
-                    int(samples[start]["paths"][key]["assigned"])),
-            ))
-            start = None
-    if start is not None:
-        end = len(samples) - 1
-        runs.append((
-            float(samples[end]["sampled_at"]) - float(samples[start]["sampled_at"]),
-            max(0, int(samples[end]["paths"][key]["assigned"]) -
-                int(samples[start]["paths"][key]["assigned"])),
-        ))
-    longest = max(runs, default=(0.0, 0), key=lambda run: run[0])
-    active_windows[key] = {
-        "active_samples": sum(bool(item["paths"][key]["active"]) for item in samples),
-        "longest_active_s": round(longest[0], 3),
-        "assigned_in_longest_active": longest[1],
-    }
+    active_rows = [item["paths"][key] for item in samples if item["paths"][key].get("active") is True]
+    def numeric(name):
+        values = [row.get(name) for row in active_rows]
+        return [float(v) for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    summary = {}
+    for name in ("rate_mbps", "deliver_rate_mbps", "queued_bytes", "eta_us",
+                 "min_rtt_us", "eff_rtt_us", "retrans_delta", "probe_timeout_streak",
+                 "ret_congest_us", "peer_probe_loss_ppm", "reply_probe_loss_ppm",
+                 "probe_request_enqueue_rejects", "probe_reply_enqueue_rejects"):
+        values = numeric(name)
+        if values:
+            values.sort()
+            summary[name] = {
+                "min": round(values[0], 3),
+                "median": round(values[len(values) // 2], 3),
+                "max": round(values[-1], 3),
+            }
+    print(f"[netperf] scheduler path {key}: active_samples={len(active_rows)} "
+          f"longest_active_s={active_windows[key]['longest_active_s']:.3f} "
+          f"assigned_delta={assigned.get(key, 0)} inputs={json.dumps(summary, sort_keys=True)}")
 participating = [key for key in ordered if assigned[key] >= real_payload]
-starved = [key for key in ordered if active_during[key] and assigned[key] < real_payload]
+# The active flag is a scheduler snapshot, not a promise that a path receives
+# payload immediately. During adaptive set transitions a path can remain
+# active briefly while in-flight work drains elsewhere. Treat it as starved
+# only when the active state is sustained for at least 1.5 seconds; this
+# catches persistent active-but-idle paths without failing on short transitions.
+active_during = {
+    key: active_windows[key]["longest_active_s"] >= 1.5
+    for key in ordered
+}
+starved = scheduler_starved_paths(assigned, active_windows, real_payload, min_active_s=1.5)
 total = sum(assigned.values())
 print(f"[netperf] scheduler load-sample {role}: samples={len(samples)} assigned_delta={assigned} active_during={active_during} active_windows={active_windows} participating={participating}")
 if total <= 0:
@@ -463,13 +526,15 @@ PY
 # ---------------------------------------------------------------------------
 iperf_one_way() {
   local label="$1" extra="${2:-}" direction="${3:-upload}"
-  local json mbps
+  local json mbps latency_output
+  local iperf_err="$SRV_DIR/iperf-$direction.stderr"
   local metrics_file="$SRV_DIR/metrics-$direction.json"
   local metrics_args=("$srv_tunnel_pid" "$cli_tunnel_pid" "$NS_SRV" "$NS_CLI" "$TAP_SRV" "$TAP_CLI")
   local profiler_srv=""
   local profiler_cli=""
   local perf_tool=""
   local pinger=""
+  local transport_capture_pids=() capture_pid
   if [[ "${PERF_LATENCY:-0}" == 1 ]]; then
     ip netns exec "$NS_CLI" ping -n -i 0.05 -c "$((IPERF_SECONDS * 20))" -w "$((IPERF_SECONDS + 2))" "$GW_V4" \
       > "$SRV_DIR/ping-load-$direction.log" 2>&1 &
@@ -538,10 +603,28 @@ while True:
             if conn_id in paths:
                 paths = {}
                 break
-            paths[conn_id] = {
+            path = {
                 "assigned": assigned_bytes,
                 "active": active,
             }
+            # Preserve the scheduler inputs that explain why an active path
+            # receives little traffic; failure artifacts must distinguish a
+            # low measured capacity from stale RTT/rate/health feedback.
+            for key in (
+                "queued_bytes", "rate_mbps", "deliver_rate_mbps", "eta_us",
+                "min_rtt_us", "eff_rtt_us", "retrans_delta",
+                "probe_timeout_streak", "retrans_delta", "ret_congest_us",
+                "peer_probe_loss_ppm", "reply_probe_loss_ppm",
+                "peer_probe_pending", "reply_probe_pending",
+                "probe_request_enqueue_rejects", "probe_reply_enqueue_rejects",
+                "stalled", "fwd_oneway_us", "ret_oneway_us",
+                "tx_delay_variation_ewma_ns",
+                "rx_probe_delay_variation_ewma_ns",
+                "rx_reply_delay_variation_ewma_ns",
+            ):
+                if key in scheduler:
+                    path[key] = scheduler[key]
+            paths[conn_id] = path
         # A complete, uniquely keyed snapshot is required; array order is not identity.
         if len(paths) == want:
             print(json.dumps({"sampled_at": time.monotonic(), "paths": paths}, separators=(",", ":")), flush=True)
@@ -552,11 +635,37 @@ PY
     scheduler_sampler=$!
     PIDS+=("$scheduler_sampler")
   fi
-  json=$(ip netns exec "$NS_CLI" iperf3 -c "$GW_V4" -p "$((PORT + 1))" -t "$IPERF_SECONDS" -J $extra 2>/dev/null) || {
+  if [[ -n "${PERF_DIAG_DIR:-}" ]]; then
+    capture_transport_state "$direction" before
+  fi
+  if [[ "${PERF_DIAG_CAPTURE:-0}" == 1 && "$PERF_CONNS" -gt 1 && -n "${PERF_DIAG_DIR:-}" && -n "$HAVE_TCPDUMP" ]]; then
+    # Capture only the scheduler endpoint to avoid doubling packet-socket load.
+    # A two-file ring bounds disk I/O while retaining the tail of the failure window.
+    local capture_log="$SRV_DIR/${scheduler_role}-underlay-$direction-tcpdump.log"
+    ip netns exec "$scheduler_ns" tcpdump -i underlay0 -s 128 -nn -U -C 32 -W 2 \
+      -w "$SRV_DIR/${scheduler_role}-underlay-$direction.pcap" "tcp port $PORT" \
+      >"$capture_log" 2>&1 &
+    capture_pid=$!
+    transport_capture_pids+=("$capture_pid")
+    sleep 0.1
+    if ! kill -0 "$capture_pid" 2>/dev/null; then
+      wait "$capture_pid" 2>/dev/null || true
+      transport_capture_pids=()
+      log "underlay tcpdump exited during startup; see $(basename "$capture_log")"
+    fi
+  fi
+  json=$(ip netns exec "$NS_CLI" iperf3 -c "$GW_V4" -p "$((PORT + 1))" -t "$IPERF_SECONDS" -J $extra 2>"$iperf_err") || {
+    log "iperf3 $label stderr:"
+    sed 's/^/[netperf]     /' "$iperf_err" | tail -30 || true
     if [[ -n "$scheduler_sampler" ]]; then
       kill "$scheduler_sampler" 2>/dev/null || true
       wait "$scheduler_sampler" 2>/dev/null || true
       PIDS=("${PIDS[@]:0:${#PIDS[@]}-1}")
+    fi
+    for capture_pid in "${transport_capture_pids[@]}"; do kill "$capture_pid" 2>/dev/null || true; wait "$capture_pid" 2>/dev/null || true; done
+    if [[ -n "${PERF_DIAG_DIR:-}" ]]; then
+      capture_transport_state "$direction" after
+      persist_perf_failure "$direction" "$scheduler_samples"
     fi
     fail "iperf3 $label: transfer failed"; return 1;
   }
@@ -565,7 +674,12 @@ PY
     wait "$scheduler_sampler" 2>/dev/null || true
     PIDS=("${PIDS[@]:0:${#PIDS[@]}-1}")
   fi
+  for capture_pid in "${transport_capture_pids[@]}"; do kill "$capture_pid" 2>/dev/null || true; wait "$capture_pid" 2>/dev/null || true; done
+  if [[ -n "${PERF_DIAG_DIR:-}" ]]; then
+    capture_transport_state "$direction" after
+  fi
   python3 "$PERF_METRICS_SCRIPT" finish "$metrics_file" "$direction" "${metrics_args[@]}" || {
+    persist_perf_failure "$direction" "$scheduler_samples"
     fail "could not sample VPN CPU/TAP counters after $direction"; return 1;
   }
   if [[ -n "$profiler_srv" || -n "$profiler_cli" ]]; then
@@ -595,8 +709,12 @@ PY
   fi
   if [[ -n "$pinger" ]]; then
     wait "$pinger" || true
-    python3 "$(dirname "$PERF_METRICS_SCRIPT")/latency_metrics.py" \
-      "$SRV_DIR/ping-load-$direction.log" "$direction" || { fail 'load latency sample invalid'; return 1; }
+    latency_output=$(python3 "$(dirname "$PERF_METRICS_SCRIPT")/latency_metrics.py" \
+      "$SRV_DIR/ping-load-$direction.log" "$direction") || { fail 'load latency sample invalid'; return 1; }
+    printf '%s\n' "$latency_output"
+    if printf '%s\n' "$latency_output" | python3 -c 'import json,sys; line=next((x for x in sys.stdin if x.startswith("LOAD_LATENCY ")), ""); d=json.loads(line.split(" ",1)[1]) if line else {}; sys.exit(0 if d.get("loss_pct",0)>0 or d.get("p95_ms",0)>=250 else 1)'; then
+      persist_perf_failure "$direction" "$scheduler_samples"
+    fi
   fi
   # iperf3 -J 的 end.sum_received / end.sum_sent 位于 JSON 尾部；
   # 最后一个 bits_per_second 就是最终汇总速率。用 grep+awk 解析，避免
@@ -620,6 +738,7 @@ PY
   if "$HAVE_AWK" -v a="$mbps" -v b="$IPERF_MIN_MBPS" 'BEGIN { exit !(a + 0 >= b + 0) }'; then
     ok "iperf3 $label: ${mbps} Mbps (>= ${IPERF_MIN_MBPS})"
   else
+    persist_perf_failure "$direction" "$scheduler_samples"
     fail "iperf3 $label: ${mbps} Mbps < ${IPERF_MIN_MBPS} threshold"
     log "iperf3 $label end-summary diagnostics:"
     printf "%s\n" "$json" |
@@ -627,6 +746,7 @@ PY
       sed 's/^/[netperf]     /' || true
   fi
   if ! scheduler_diag "$direction" "$scheduler_samples"; then
+    persist_perf_failure "$direction" "$scheduler_samples"
     fail "adaptive scheduler utilization gate failed ($direction, conns=$PERF_CONNS)"
     return 1
   fi

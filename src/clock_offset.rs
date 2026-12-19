@@ -1,26 +1,18 @@
-// ======================= 双向时钟偏移探针 wire 格式（虚拟时钟同步） =======================
+// ======================= 双向时钟探针 wire 格式（未校准的复合观测） =======================
 //
-// 与 Go clock_offset.go 逐字节对齐。用途（Phase 2 接入后生效）：为参考连接 ref
-// 解出自身的去程/回程不对称度，从而去掉跨路径探针分解里被迫引入的公共偏移 δ，
-// 恢复 fwd+ret=RTT 严格自洽。用"两端各留两枚时间戳"的往返探针补上缺失的方程：
+// 与 Go clock_offset.go 逐字节对齐。四时间戳探针不能在未知路径不对称时
+// 单独解出真实时钟偏移。设 B 时钟 = A 时钟 + θ，正/反向网络时延为 F/R：
 //
-//	A 发送 t1，B 接收 t2；B 回包发送 t3，A 接收 t4。
-//	  去程 RTT 分量：t2-t1 = F + θ
-//	  回程 RTT 分量：t4-t3 = B - θ
-//	  其中 θ = A 时钟相对 B 的偏移。
+//   t2-t1 = F+θ
+//   t4-t3 = R-θ
+//   ((t2-t1)-(t4-t3))/2 = θ+(F-R)/2
 //
-// 抗指纹：与 RTT 探针同纪律——seq==0 控制帧，appendPaddedFrame 写出，节奏抖动。
+// 中位数/MAD 只能描述复合观测的中心与离散程度，不能给出时钟校准误差界。
+// 统计估计器仅作诊断；调度器不向 API 发布该值作为可信时钟偏移，也不得用于
+// 绝对单向时延或路径不对称校正。绝对单向时延须依赖独立时钟参考及明确误差界。
 //
-// 载荷固定 30B：
-//
-//	[0]       kind    0x05 时钟偏移探针 / 0x06 回包
-//	[1]       flags  必须为 0
-//	[2:6]     nonce  uint32 BE，发起端关联 id
-//	[6:10]    conn   uint32 BE，目标连接 index
-//	[10:18]   send_ts uint64 BE，发起端发送时间戳（发送循环写入）
-//	[18:26]   recv_ts uint64 BE，回包端接收时刻；探针=0，回包=填充
-//	[26:30]   off_ts  uint32 BE，回包端注入时刻（UnixMilli 低 32 位，即 t3）
-
+// t1/t2/t3/t4 的 wire layout 保持不变。RTT 探针使用发起端本地单调时钟，
+// 不得与这里的跨主机墙上时钟时间戳混用。
 use crate::protocol::{CONTROL_KIND_CLOCK_PROBE, CONTROL_KIND_CLOCK_REPLY};
 
 pub const CLOCK_OFFSET_WIRE_LEN: usize = 30;
@@ -143,10 +135,9 @@ pub fn patch_clock_offset_send_ts_at(send_buffer: &mut [u8], frame_start: usize,
 
 /// 组合判断：任何探针类控制帧（RTT 或时钟偏移）。
 pub fn is_probe_payload(payload: &[u8]) -> bool {
-    is_rtt_probe_frame(payload) || is_clock_offset_frame(payload)
+    crate::measurement_probe::is_measurement_probe_frame(payload)
 }
 
-use crate::rtt_probe::is_rtt_probe_frame;
 
 #[cfg(test)]
 mod tests {
@@ -170,7 +161,7 @@ mod tests {
         assert_eq!(recv_ts, 0);
         assert_eq!(tx_ts, 0);
         assert!(is_clock_offset_frame(&buf));
-        assert!(is_probe_payload(&buf));
+        assert!(!is_probe_payload(&buf), "v7 must not dispatch the retired clock-offset frame");
 
         let mut reply = Vec::new();
         append_clock_offset_reply_frame(
@@ -193,7 +184,7 @@ mod tests {
         assert_eq!(r, 0x99aa_bbcc_ddee_ff00);
         assert_eq!(tx, 0x1234_5678);
         assert!(is_clock_offset_frame(&reply));
-        assert!(is_probe_payload(&reply));
+        assert!(!is_probe_payload(&reply), "v7 must not dispatch the retired clock-offset reply");
 
         // 严格校验：错误长度拒绝；错误 flags 被 is_* 宽松预检接受（只查 kind），
         // 但 parse 严格拒绝

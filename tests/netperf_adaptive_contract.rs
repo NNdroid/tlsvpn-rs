@@ -11,6 +11,7 @@ use std::fs;
 #[test]
 fn real_tap_exercises_adaptive_multipath_and_enforces_utilization() {
     let script = fs::read_to_string("scripts/net_perf_test.sh").expect("read net_perf_test.sh");
+    let metrics = fs::read_to_string("scripts/perf_metrics.py").expect("read perf_metrics.py");
     for marker in [
         r#"PERF_CONNS="${PERF_CONNS:-4}""#,
         r#"\"conns\": $PERF_CONNS"#,
@@ -19,11 +20,11 @@ fn real_tap_exercises_adaptive_multipath_and_enforces_utilization() {
         r#".get("active""#,
         "real_payload = 1 << 20",
         "if not participating:",
-        "active_during[key] and assigned[key] < real_payload",
+        "starved = scheduler_starved_paths(assigned, active_windows, real_payload, min_active_s=1.5)",
         "samples_file",
         "scheduler load-sample",
         r#""sampled_at""#,
-        "active_windows = {}",
+        "active_windows = scheduler_active_windows(samples, ordered, max_gap_s=0.20)",
         r#""longest_active_s""#,
         r#""assigned_in_longest_active""#,
         "time.sleep(0.05)",
@@ -45,10 +46,47 @@ fn real_tap_exercises_adaptive_multipath_and_enforces_utilization() {
         "'arp or icmp or icmp6'",
         r#"tcpdump -i "$dev""#,
         "{client,server}-{tap,underlay}.log",
+        "capture_transport_state",
+        "persist_perf_failure",
+        "ss -tinm",
+        "tc -s qdisc show dev underlay0",
+        "cat /proc/net/snmp",
+        "tcpdump -i underlay0 -s 128 -nn -U",
+        "PERF_DIAG_DIR",
+        "loss_pct",
+        "p95_ms",
+        "deliver_rate_mbps",
+        "eff_rtt_us",
+        "probe_timeout_streak",
+        "ret_congest_us",
+        "peer_probe_loss_ppm",
+        "reply_probe_loss_ppm",
+        "peer_probe_pending",
+        "reply_probe_pending",
+        "rx_probe_delay_variation_ewma_ns",
+        "rx_reply_delay_variation_ewma_ns",
+        "queued_bytes",
+        "persist_perf_failure \"$direction\" \"$scheduler_samples\"",
     ] {
+        let source = if marker == r#""assigned_in_longest_active""# {
+            &metrics
+        } else {
+            &script
+        };
         assert!(
-            script.contains(marker),
+            source.contains(marker),
             "net-perf adaptive gate missing {marker:?}"
         );
+    }
+    let candidates = fs::read_to_string("scripts/dataplane_candidates.sh")
+        .expect("read dataplane_candidates.sh");
+    for marker in [
+        "PERF_DIAG_CAPTURE=1",
+        "PERF_CASE_NAME=",
+        "tee -a \"$log\"",
+        "attempt=$attempt",
+        "attempt_log=",
+    ] {
+        assert!(candidates.contains(marker), "candidate diagnostics missing {marker:?}");
     }
 }

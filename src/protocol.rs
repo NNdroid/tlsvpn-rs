@@ -3,10 +3,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 // v4 绑定内层 AEAD AAD 到帧头 padLen（数据帧）与 FEC parity 描述符（校验帧）。
 // v5 新增 0x07 active-paths 控制帧：两端周期广播调度器选中的 connIndex 位图，
-// 对端面板据此标注对端活跃连接。未知控制 kind 一律断链，混合 v5/v6 无法互连。
+// 对端面板据此标注对端活跃连接。未知控制 kind 一律断链，混合 v6/v7 无法互连。
 // v6 requires a TLS-exporter HMAC over the exact successful HandshakeResp JSON bytes.
-// Missing proofs are rejected; there is no v5 downgrade or rolling-upgrade path.
-pub const PROTOCOL_VERSION: i64 = 6;
+// v7 defines directional measurement probe/reply frames with monotonic sender timestamps.
+// Missing proofs are rejected; there is no v6 downgrade or rolling-upgrade path.
+pub const PROTOCOL_VERSION: i64 = 7;
 
 pub const CONTROL_KIND_FEC_PARITY: u8 = 0x01;
 pub const CONTROL_KIND_FEC_MODE: u8 = 0x02;
@@ -18,6 +19,8 @@ pub const CONTROL_KIND_CLOCK_PROBE: u8 = 0x05;
 pub const CONTROL_KIND_CLOCK_REPLY: u8 = 0x06;
 // 0x07 active-paths：本端调度器活跃槽位位图广播（对齐 Go protocol_v3.go）。
 pub const CONTROL_KIND_ACTIVE_PATHS: u8 = 0x07;
+pub const CONTROL_KIND_MEASUREMENT_PROBE: u8 = 0x08;
+pub const CONTROL_KIND_MEASUREMENT_REPLY: u8 = 0x09;
 
 // 0x07 帧载荷长度：[1B kind][2B connIndex 位图(BE)]。位图 16 位覆盖
 // maxConnectionsPerIP=16 的全部合法槽位。
@@ -105,11 +108,9 @@ pub fn control_kind(payload: &[u8]) -> Result<u8, String> {
     match kind {
         CONTROL_KIND_FEC_PARITY
         | CONTROL_KIND_FEC_MODE
-        | CONTROL_KIND_RTT_PROBE
-        | CONTROL_KIND_RTT_REPLY
-        | CONTROL_KIND_CLOCK_PROBE
-        | CONTROL_KIND_CLOCK_REPLY
-        | CONTROL_KIND_ACTIVE_PATHS => Ok(kind),
+        | CONTROL_KIND_ACTIVE_PATHS
+        | CONTROL_KIND_MEASUREMENT_PROBE
+        | CONTROL_KIND_MEASUREMENT_REPLY => Ok(kind),
         _ => Err(format!("unsupported protocol-v3 control kind 0x{kind:02x}")),
     }
 }
@@ -373,6 +374,12 @@ mod tests {
         assert_eq!(control_kind(&[CONTROL_KIND_FEC_PARITY]).unwrap(), 0x01);
         assert_eq!(control_kind(&[CONTROL_KIND_FEC_MODE]).unwrap(), 0x02);
         assert_eq!(control_kind(&[CONTROL_KIND_ACTIVE_PATHS]).unwrap(), 0x07);
+        assert_eq!(control_kind(&[CONTROL_KIND_MEASUREMENT_PROBE]).unwrap(), 0x08);
+        assert_eq!(control_kind(&[CONTROL_KIND_MEASUREMENT_REPLY]).unwrap(), 0x09);
+        assert!(control_kind(&[CONTROL_KIND_RTT_PROBE]).is_err());
+        assert!(control_kind(&[CONTROL_KIND_RTT_REPLY]).is_err());
+        assert!(control_kind(&[CONTROL_KIND_CLOCK_PROBE]).is_err());
+        assert!(control_kind(&[CONTROL_KIND_CLOCK_REPLY]).is_err());
         assert!(control_kind(&[0x7f]).is_err());
         assert!(control_kind(&[]).is_err());
     }

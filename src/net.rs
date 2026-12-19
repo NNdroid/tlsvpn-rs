@@ -1522,6 +1522,11 @@ impl AdaptiveBackend for Backend {
 /// 探针调度器的目标抽象实现：Backend 提供 probe_ch 投递与单向时延发布。
 impl crate::probe_scheduler::ProbeTarget for Backend {
     #[inline]
+    fn scheduler_state(&self) -> &SchedulerBackendState {
+        &self.scheduler
+    }
+
+    #[inline]
     fn push_probe(&self, payload: Vec<u8>) -> bool {
         match self.probe_ch.lock().as_ref() {
             Some(tx) => tx.try_send(payload).is_ok(),

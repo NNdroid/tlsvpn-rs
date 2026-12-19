@@ -1665,10 +1665,9 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
         } else {
             0
         },
-        // 声明支持跨路径 RTT 探针 + 双向时钟偏移探针；服务端同意后才启用调度器
-        // （对齐 Go client.go 握手请求，恒声明）。
+        // v7 使用配对单调时钟测量帧；不再请求旧四时间戳时钟偏移探针。
         rtt_probe: true,
-        clock_offset: true,
+        clock_offset: false,
         brutal_groups: true,
         brutal_total_tx: cl.brutal_up,
         brutal_total_rx: cl.brutal_down,
@@ -2292,7 +2291,7 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
                             // 投递给调度器（非阻塞 on_frame），否则丢弃（防御性，
                             // 绝不因探针断连）。
                             if seq == 0 && crate::clock_offset::is_probe_payload(&data) {
-                                if crate::rtt_probe::is_rtt_probe_frame(&data) {
+                                if crate::measurement_probe::is_measurement_probe_frame(&data) {
                                     if let Some(r) = cl.rtt_probe.lock().as_ref() {
                                         r.on_frame(&data, conn_index);
                                     }
@@ -2479,13 +2478,17 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
             let start = send_buf.len();
             append_padded_frame_with_limit(&mut send_buf, 0, &payload, None, pad_record_limit);
             let kind = payload.first().copied().unwrap_or(0);
-            let now_ns = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0);
-            if kind == crate::protocol::CONTROL_KIND_RTT_PROBE {
-                crate::rtt_probe::patch_rtt_probe_send_ts_at(&mut send_buf, start, now_ns);
+            if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_PROBE {
+                let now_ns = crate::rtt_probe::monotonic_ns();
+                crate::measurement_probe::patch_measurement_send_ts_at(&mut send_buf, start, now_ns);
+            } else if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_REPLY {
+                let now_ns = crate::rtt_probe::monotonic_ns();
+                crate::measurement_probe::patch_measurement_reply_ts_at(&mut send_buf, start, now_ns);
             } else if kind == crate::protocol::CONTROL_KIND_CLOCK_PROBE {
+                let now_ns = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
                 crate::clock_offset::patch_clock_offset_send_ts_at(&mut send_buf, start, now_ns);
             }
         }

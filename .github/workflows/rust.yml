@@ -1,5 +1,10 @@
 name: Rust Tests and Benchmark
 
+# Keep only the newest run for each PR/ref; cancel stale running and pending runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
     branches: [ "main", "master" ]
@@ -36,6 +41,7 @@ jobs:
         python3 -m unittest discover -s tests -p 'test_perf_metrics.py'
         python3 -m unittest discover -s tests -p 'test_latency_metrics.py'
         python3 -m unittest discover -s tests -p 'test_perf_flame.py'
+        python3 -m unittest discover -s scripts -p 'test_scheduler_metrics.py'
         cargo test --features alloc-profile --bin tlsvpn
 
     - name: Check Linux ARM64 dataplane
@@ -207,16 +213,25 @@ jobs:
       with:
         go-version: 'stable'
 
+    - name: Resolve matching Go source ref
+      id: go-source-ref
+      run: |
+        ref=main
+        if [ -n "${GITHUB_HEAD_REF:-}" ] && git ls-remote --exit-code https://github.com/NNdroid/tlsvpn.git "refs/heads/${GITHUB_HEAD_REF}" >/dev/null 2>&1; then
+          ref="$GITHUB_HEAD_REF"
+        fi
+        echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
     - name: Checkout Go implementation (cross-language matrix)
       uses: actions/checkout@v4
       with:
         repository: NNdroid/tlsvpn
-        ref: main
+        ref: ${{ steps.go-source-ref.outputs.ref }}
         path: go-impl
 
     - name: Record the Go commit this run builds
       run: |
-        # Rust main always validates against the current Go main protocol line.
+        # Prefer the matching Go branch for paired pull requests; otherwise validate against Go main.
         git -C go-impl log -1 --format='go-impl @ %h (%s)'
         cat <<'EOF'
         If the Go build below fails on tlsvpn source, the break is in NNdroid/tlsvpn,
@@ -313,28 +328,29 @@ jobs:
             timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh || true
         done
 
-    # Build the opt-in Go RX instrumentation from a pinned diagnostic commit,
-    # separate from the Go-main binary used by the release-gating matrix.
-    # This keeps temporary diagnostics out of the normal interoperability path.
+    # Build the opt-in Go RX instrumentation from the matching protocol-v7
+    # PR head, separate from the release-gating Go binary. The pinned revision
+    # must stay protocol-compatible with this Rust PR or diagnostics fail before
+    # reaching the receive path being investigated.
     - name: Checkout pinned Go RX diagnostic source
       if: always() && steps.netperf_rs_go.outcome != 'success'
       uses: actions/checkout@v4
       with:
         repository: NNdroid/tlsvpn
-        ref: add267259896d43333f819d4c0ef710ccff2d583
+        ref: b21037984651c10d0ab42283e49f7a1d65b59c84
         path: go-diag
 
-    - name: Build and run Go RX delivery diagnostics (2 paths)
+    - name: Build and run Go RX delivery diagnostics (4 paths)
       if: always() && steps.netperf_rs_go.outcome != 'success'
       continue-on-error: true
       run: |
         (cd go-diag && bash scripts/build.sh)
         for attempt in 1 2 3; do
-          echo "=== instrumented Go -> Rust PERF_CONNS=2 attempt=$attempt ==="
+          echo "=== instrumented Go -> Rust PERF_CONNS=4 attempt=$attempt ==="
           sudo -E env \
             BIN_SRV="${{ github.workspace }}/dist/tlsvpn" \
             BIN_CLI="${{ github.workspace }}/go-diag/bin/tlsvpn_linux_amd64" \
-            FLAVOR_SRV=rs FLAVOR_CLI=go PERF_CONNS=2 IPERF_SECONDS=1 TLSVPN_RX_DIAG=1 \
+            FLAVOR_SRV=rs FLAVOR_CLI=go PERF_CONNS=4 IPERF_SECONDS=1 TLSVPN_RX_DIAG=1 \
             timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh || true
         done
 
