@@ -2260,10 +2260,11 @@ fn flush_outbound(sess: &mut MioSession, close: &mut bool) {
     sess.send_buf.clear();
     // 控制帧优先：先排空有界探针队列，再拉取数据批次，避免持续数据流推迟 RTT/时钟探针。
     // 队列容量固定为 33；本轮最多处理当前已排队的控制帧，随后进入数据批次。
-// 排空跨路径探针帧（RTT/时钟偏移，seq==0 控制帧）：与数据帧同批写出，探针在
+        // 排空跨路径探针帧（RTT/时钟偏移，seq==0 控制帧）：与数据帧同批写出，探针在
     // Write 前 patch send_ts（固定偏移）。对齐 Go writeProbe。
     if let Some(probe_rx) = &sess.probe_rx {
-        while let Ok(payload) = probe_rx.try_recv() {
+        for _ in 0..33 {
+            let Ok(payload) = probe_rx.try_recv() else { break; };
             let start = sess.send_buf.len();
             append_padded_frame_with_limit(
                 &mut sess.send_buf,
