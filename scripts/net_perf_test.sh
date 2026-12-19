@@ -254,7 +254,27 @@ route_path_check() {
 # ---------------------------------------------------------------------------
 ping_check() {
   local label="$1" target="$2" v6="$3"
-  local warmup="" warmup_attempt=0 out loss avg
+  local warmup="" warmup_attempt=0 out loss avg preflight="" preflight_ok=0
+  # Resolve the tunnel gateway's L2 neighbor before starting the strict
+  # consecutive-reply warm-up. On a newly created TAP, the first IPv4 probes
+  # can otherwise race ARP: the client reports Destination Host Unreachable
+  # while the server's ARP reply is still in flight. This is setup convergence,
+  # not ICMP loss. The measured 10-packet sample below remains strict (0% loss).
+  for attempt in 1 2 3 4 5 6; do
+    if [[ "$v6" == "v6" ]]; then
+      preflight=$(ip netns exec "$NS_CLI" ping -6 -n -c 1 -W 1 "$target" 2>&1) || true
+    else
+      preflight=$(ip netns exec "$NS_CLI" ping -n -c 1 -W 1 "$target" 2>&1) || true
+    fi
+    if printf '%s\\n' "$preflight" | grep -Eq '\\bbytes from\\b'; then
+      preflight_ok=1
+      break
+    fi
+    sleep 0.25
+  done
+  if [[ "$preflight_ok" -ne 1 ]]; then
+    log "ping $label neighbor preflight did not receive an Echo Reply; continuing with strict warm-up for full diagnostics"
+  fi
   # Send the same maximum of 30 probes at 200ms intervals, but do not wait
   # three seconds serially after every lost packet. The 15s overall deadline
   # leaves time for TAP/underlay captures and runtime diagnostics on failure.
