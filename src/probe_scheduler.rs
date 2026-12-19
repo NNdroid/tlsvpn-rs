@@ -2,7 +2,7 @@
 //! clock_offset.go 的调度器部分）。
 //!
 //! 每侧各一个调度器线程：客户端挂 Client、服务端每会话挂 ClientSession。同一
-//! 结构既发起探针（initiator）也响应回包（responder），两侧对称。probeCh（cap 8）
+//! 结构既发起探针（initiator）也响应回包（responder），两侧对称。probeCh（cap 33）
 //! 由发送循环持有，探针/回包经它投递到物理连接写路径（与 keepalive 同路），
 //! 读循环把探针帧前置拦截后经 on_frame 投递回来。
 //!
