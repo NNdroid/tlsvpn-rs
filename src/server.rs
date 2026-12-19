@@ -2258,6 +2258,8 @@ fn flush_outbound(sess: &mut MioSession, close: &mut bool) {
     let mut written_batch = TxFrameTotals::default();
     let mut last_frame_start = None;
     sess.send_buf.clear();
+    let mut probe_patch_offsets = [(0usize, 0u8); 33];
+    let mut probe_patch_count = 0usize;
     // 控制帧优先：先排空有界探针队列，再拉取数据批次，避免持续数据流推迟 RTT/时钟探针。
     // 队列容量固定为 33；本轮最多处理当前已排队的控制帧，随后进入数据批次。
         // 排空跨路径探针帧（RTT/时钟偏移，seq==0 控制帧）：与数据帧同批写出，探针在
@@ -2274,19 +2276,8 @@ fn flush_outbound(sess: &mut MioSession, close: &mut bool) {
                 sess.pad_record_limit,
             );
             let kind = payload.first().copied().unwrap_or(0);
-            if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_PROBE {
-                let now_ns = crate::rtt_probe::monotonic_ns();
-                crate::measurement_probe::patch_measurement_send_ts_at(&mut sess.send_buf, start, now_ns);
-            } else if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_REPLY {
-                let now_ns = crate::rtt_probe::monotonic_ns();
-                crate::measurement_probe::patch_measurement_reply_ts_at(&mut sess.send_buf, start, now_ns);
-            } else if kind == crate::protocol::CONTROL_KIND_CLOCK_PROBE {
-                let now_ns = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0);
-                crate::clock_offset::patch_clock_offset_send_ts_at(&mut sess.send_buf, start, now_ns);
-            }
+            probe_patch_offsets[probe_patch_count] = (start, kind);
+            probe_patch_count += 1;
         }
     }
     // 命中批量上限时队列里可能还有帧：置 tx_leftover，供无新唤醒时的
@@ -2338,6 +2329,20 @@ fn flush_outbound(sess: &mut MioSession, close: &mut bool) {
         // 见 SchedulerBackendState::note_capacity_sample）。加密写与 drain_tls
         // 的 write_tls 冲刷逐段累计入 note_write 窗口；WouldBlock 立即返回耗时
         // ≈0，无害。
+        // Patch timestamps only after data batching/padding, immediately before TLS enqueue.
+        for &(start, kind) in &probe_patch_offsets[..probe_patch_count] {
+            if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_PROBE {
+                crate::measurement_probe::patch_measurement_send_ts_at(&mut sess.send_buf, start, crate::rtt_probe::monotonic_ns());
+            } else if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_REPLY {
+                crate::measurement_probe::patch_measurement_reply_ts_at(&mut sess.send_buf, start, crate::rtt_probe::monotonic_ns());
+            } else if kind == crate::protocol::CONTROL_KIND_CLOCK_PROBE {
+                let now_ns = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                crate::clock_offset::patch_clock_offset_send_ts_at(&mut sess.send_buf, start, now_ns);
+            }
+        }
         let w_start = Instant::now();
         if let Err(e) = sess.tls.writer().write_all(&sess.send_buf) {
             debug!("closing session: tls plaintext writer failed: {}", e);
