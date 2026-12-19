@@ -2425,6 +2425,30 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
         // ---- 上行：端口唤醒时拉帧成批发送 ----
         let ic_tx_ref = ic_tx.as_deref();
         send_buf.clear();
+        // 控制帧优先：先排空有界探针队列，再拉取数据批次，避免持续数据流推迟 RTT/时钟探针。
+        // 队列容量固定为 33；本轮最多处理当前已排队的控制帧，随后进入数据批次。
+// 排空跨路径探针帧（RTT/时钟偏移，seq==0 控制帧）：与数据帧同批写出，
+        // 探针在 Write 前 patch send_ts（固定偏移），即使排队也测得精确发送时刻。
+        // 对齐 Go writeProbe（appendPaddedFrame 逐帧随机桶尺寸，与记录/保活同尺寸
+        // 分布，消除流量特征）。
+        while let Ok(payload) = probe_rx.try_recv() {
+            let start = send_buf.len();
+            append_padded_frame_with_limit(&mut send_buf, 0, &payload, None, pad_record_limit);
+            let kind = payload.first().copied().unwrap_or(0);
+            if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_PROBE {
+                let now_ns = crate::rtt_probe::monotonic_ns();
+                crate::measurement_probe::patch_measurement_send_ts_at(&mut send_buf, start, now_ns);
+            } else if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_REPLY {
+                let now_ns = crate::rtt_probe::monotonic_ns();
+                crate::measurement_probe::patch_measurement_reply_ts_at(&mut send_buf, start, now_ns);
+            } else if kind == crate::protocol::CONTROL_KIND_CLOCK_PROBE {
+                let now_ns = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                crate::clock_offset::patch_clock_offset_send_ts_at(&mut send_buf, start, now_ns);
+            }
+        }
         let mut tx_packets_batch = 0u64;
         let mut written_batch = TxFrameTotals::default();
         let mut pad_bytes_batch = 0usize;
@@ -2470,29 +2494,7 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
             };
         }
 
-        // 排空跨路径探针帧（RTT/时钟偏移，seq==0 控制帧）：与数据帧同批写出，
-        // 探针在 Write 前 patch send_ts（固定偏移），即使排队也测得精确发送时刻。
-        // 对齐 Go writeProbe（appendPaddedFrame 逐帧随机桶尺寸，与记录/保活同尺寸
-        // 分布，消除流量特征）。
-        while let Ok(payload) = probe_rx.try_recv() {
-            let start = send_buf.len();
-            append_padded_frame_with_limit(&mut send_buf, 0, &payload, None, pad_record_limit);
-            let kind = payload.first().copied().unwrap_or(0);
-            if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_PROBE {
-                let now_ns = crate::rtt_probe::monotonic_ns();
-                crate::measurement_probe::patch_measurement_send_ts_at(&mut send_buf, start, now_ns);
-            } else if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_REPLY {
-                let now_ns = crate::rtt_probe::monotonic_ns();
-                crate::measurement_probe::patch_measurement_reply_ts_at(&mut send_buf, start, now_ns);
-            } else if kind == crate::protocol::CONTROL_KIND_CLOCK_PROBE {
-                let now_ns = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0);
-                crate::clock_offset::patch_clock_offset_send_ts_at(&mut send_buf, start, now_ns);
-            }
-        }
-
+        
         if send_buf.is_empty()
             && !tls.wants_write()
             && last_keepalive.elapsed() > Duration::from_secs(4)
