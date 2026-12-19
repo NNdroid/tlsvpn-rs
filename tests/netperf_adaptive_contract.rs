@@ -58,6 +58,13 @@ fn real_tap_exercises_adaptive_multipath_and_enforces_utilization() {
         "deliver_rate_mbps",
         "eff_rtt_us",
         "probe_timeout_streak",
+        "ret_congest_us",
+        "peer_probe_loss_ppm",
+        "reply_probe_loss_ppm",
+        "peer_probe_pending",
+        "reply_probe_pending",
+        "rx_probe_delay_variation_ewma_ns",
+        "rx_reply_delay_variation_ewma_ns",
         "queued_bytes",
         "persist_perf_failure \"$direction\" \"$scheduler_samples\"",
     ] {
