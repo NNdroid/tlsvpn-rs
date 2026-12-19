@@ -569,8 +569,13 @@ while True:
             for key in (
                 "queued_bytes", "rate_mbps", "deliver_rate_mbps", "eta_us",
                 "min_rtt_us", "eff_rtt_us", "retrans_delta",
-                "probe_timeout_streak", "stalled", "fwd_oneway_us",
-                "ret_oneway_us", "tx_delay_variation_ewma_ns",
+                "probe_timeout_streak", "retrans_delta", "ret_congest_us",
+                "peer_probe_loss_ppm", "reply_probe_loss_ppm",
+                "peer_probe_pending", "reply_probe_pending",
+                "stalled", "fwd_oneway_us", "ret_oneway_us",
+                "tx_delay_variation_ewma_ns",
+                "rx_probe_delay_variation_ewma_ns",
+                "rx_reply_delay_variation_ewma_ns",
             ):
                 if key in scheduler:
                     path[key] = scheduler[key]
