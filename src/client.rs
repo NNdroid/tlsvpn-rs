@@ -2429,6 +2429,8 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
         let mut probe_patch_count = 0usize;
         // 控制帧优先：先排空有界探针队列，再拉取数据批次，避免持续数据流推迟 RTT/时钟探针。
         // 队列容量固定为 33；本轮最多处理当前已排队的控制帧，随后进入数据批次。
+        // TLS 仍有待冲刷密文时不取出探针，避免时间戳早于实际可发送时机。
+        if !tls.wants_write() {
         // 排空跨路径探针帧（RTT/时钟偏移，seq==0 控制帧）：与数据帧同批写出，
         // 探针在 Write 前 patch send_ts（固定偏移），即使排队也测得精确发送时刻。
         // 对齐 Go writeProbe（appendPaddedFrame 逐帧随机桶尺寸，与记录/保活同尺寸
@@ -2440,6 +2442,7 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
             let kind = payload.first().copied().unwrap_or(0);
             probe_patch_offsets[probe_patch_count] = (start, kind);
             probe_patch_count += 1;
+        }
         }
         let mut tx_packets_batch = 0u64;
         let mut written_batch = TxFrameTotals::default();
