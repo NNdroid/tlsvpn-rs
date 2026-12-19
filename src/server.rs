@@ -1653,287 +1653,6 @@ fn worker_loop(
                 && !sess.tls.wants_write()
             {
                 sess.send_buf.clear();
-    // 控制帧优先：先排空有界探针队列，再拉取数据批次，避免持续数据流推迟 RTT/时钟探针。
-    // 队列容量固定为 33；本轮最多处理当前已排队的控制帧，随后进入数据批次。
-// 排空跨路径探针帧（RTT/时钟偏移，seq==0 控制帧）：与数据帧同批写出，探针在
-    // Write 前 patch send_ts（固定偏移）。对齐 Go writeProbe。
-    if let Some(probe_rx) = &sess.probe_rx {
-        while let Ok(payload) = probe_rx.try_recv() {
-            let start = sess.send_buf.len();
-            append_padded_frame_with_limit(
-                &mut sess.send_buf,
-                0,
-                &payload,
-                None,
-                sess.pad_record_limit,
-            );
-            let kind = payload.first().copied().unwrap_or(0);
-            if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_PROBE {
-                let now_ns = crate::rtt_probe::monotonic_ns();
-                crate::measurement_probe::patch_measurement_send_ts_at(&mut sess.send_buf, start, now_ns);
-            } else if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_REPLY {
-                let now_ns = crate::rtt_probe::monotonic_ns();
-                crate::measurement_probe::patch_measurement_reply_ts_at(&mut sess.send_buf, start, now_ns);
-            } else if kind == crate::protocol::CONTROL_KIND_CLOCK_PROBE {
-                let now_ns = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0);
-                crate::clock_offset::patch_clock_offset_send_ts_at(&mut sess.send_buf, start, now_ns);
-            }
-        }
-    }                append_padded_frame_with_limit(
-                    &mut sess.send_buf,
-                    0,
-                    &[],
-                    None,
-                    sess.pad_record_limit,
-                );
-                if sess.tls.writer().write_all(&sess.send_buf).is_ok() {
-                    sess.last_keepalive = Instant::now();
-                }
-            }
-
-            if let Some(c_sess) = &sess.client_session {
-                if c_sess.port.is_sequence_exhausted() {
-                    let mut epoch = c_sess.epoch_state.write();
-                    if !epoch.instance_id.starts_with("exhausted-") {
-                        epoch.instance_id = format!("exhausted-{}", gen_session_id());
-                        epoch.epoch = epoch.epoch.saturating_add(1);
-                        c_sess.stat.active_conns.store(0, Ordering::Release);
-                        warn!(
-                            "[{}] sequence space exhausted; forcing a fresh key epoch",
-                            c_sess.stat.client_id
-                        );
-                    }
-                    debug!("closing token {:?}: sequence space exhausted", token);
-                    closed_tokens.push(*token);
-                    continue;
-                }
-                if c_sess.epoch_state.read().epoch != sess.session_epoch {
-                    debug!("closing token {:?}: session epoch mismatch", token);
-                    closed_tokens.push(*token);
-                    continue;
-                }
-                if c_sess.stat.force_disconnect.load(Ordering::Relaxed) {
-                    debug!("closing token {:?}: forced disconnect", token);
-                    closed_tokens.push(*token);
-                    continue;
-                }
-            }
-
-            // 写积压超过 3s 视为对端卡死（对齐 Go datapathWriteTimeout）。
-            // 判定瞬间标记 stalled，调度器立即跳过该后端。
-            if let Some(stalled_at) = sess.write_stalled {
-                if stalled_at.elapsed() > Duration::from_secs(3) {
-                    debug!("closing token {:?}: TLS write stalled for >3s", token);
-                    if let Some(backend) = &sess.tx_backend {
-                        backend.scheduler.mark_stalled();
-                    }
-                    closed_tokens.push(*token);
-                    continue;
-                }
-            }
-
-            // 从端口通道拉帧成批发送（对齐 Go 下行写协程）。空闲会话在
-            // 无唤醒、无残留积压、无写阻塞时跳过，省掉一次队列锁往返；
-            // 有任何一项成立则必须 flush。
-            let wake_pending = sess
-                .tx_backend
-                .as_ref()
-                .and_then(|b| b.notify.as_ref())
-                .map(|n| n.pending())
-                .unwrap_or(false);
-            let mut close = false;
-            if wake_pending || sess.tx_leftover || sess.tls.wants_write()
-                || sess.write_stalled.is_some()
-            {
-                flush_outbound(sess, &mut close);
-            }
-            if close {
-                closed_tokens.push(*token);
-            }
-        }
-
-        // ===== 读事件与数据面 =====
-        for event in events.iter() {
-            let token = event.token();
-            if token == TOKEN_WAKE {
-                // 下行帧就绪：冲刷脏 Token 对应的会话（事件驱动路径）
-                while let Some(dirty) = dirty_tokens.pop() {
-                    if let Some(sess) = mio_sessions.get_mut(&dirty) {
-                        let mut close = false;
-                        flush_outbound(sess, &mut close);
-                        if close {
-                            closed_tokens.push(dirty);
-                        }
-                    }
-                }
-            } else if mio_sessions.contains_key(&token) {
-                let mut close = false;
-                let mut tarpit = false;
-
-                if event.is_readable() {
-                    let sess = mio_sessions.get_mut(&token).unwrap();
-                    // 第一层嗅探：明文首字节非 0x16 → 403
-                    if !sess.sniffed {
-                        let mut peek_buf = [0u8; 1];
-                        match sess.socket.peek(&mut peek_buf) {
-                            Ok(1) => {
-                                sess.sniffed = true;
-                                if peek_buf[0] != 0x16 {
-                                    serve_fallback_http(&mut sess.socket, false);
-                                    close = true;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    if !close {
-                        // mio readiness is edge-triggered: keep servicing this fd
-                        // until the underlying socket itself returns WouldBlock.
-                        // Interleave every ciphertext read with rustls processing and
-                        // plaintext frame draining so neither rustls buffer can become
-                        // the reason we stop before reaching EAGAIN.
-                        'socket_read: loop {
-                            match sess.tls.read_tls(&mut sess.socket) {
-                                Ok(0) => {
-                                    debug!("closing token {:?}: tls.read_tls returned EOF", token);
-                                    close = true;
-                                    break 'socket_read;
-                                }
-                                Ok(_) => {
-                                    sess.last_rx = Instant::now();
-                                }
-                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                    break 'socket_read;
-                                }
-                                Err(e) => {
-                                    debug!("closing token {:?}: tls.read_tls failed: {}", token, e);
-                                    close = true;
-                                    break 'socket_read;
-                                }
-                            }
-
-                            if let Err(e) = sess.tls.process_new_packets() {
-                                debug!(
-                                    "closing token {:?}: tls.process_new_packets failed: {}",
-                                    token, e
-                                );
-                                if !sess.handshake_done {
-                                    serve_fallback_http(&mut sess.socket, false);
-                                }
-                                close = true;
-                                break 'socket_read;
-                            }
-
-                            // 第二层嗅探（对齐 Go peekBuf2 >= 0x20 检查）。
-                            if !sess.sniffed_inner {
-                                match sess.scanner.peek_first_byte() {
-                                    Some(b) if b >= 0x20 => {
-                                        let is_h2 = sess.tls.alpn_protocol() == Some(b"h2");
-                                        serve_fallback_http(&mut sess.tls.writer(), is_h2);
-                                        close = true;
-                                    }
-                                    Some(_) => sess.sniffed_inner = true,
-                                    None => {}
-                                }
-                            }
-
-                            if !close {
-                                process_plain_frames(
-                                    sess,
-                                    &core,
-                                    &mut close,
-                                    &mut tarpit,
-                                    &mut reorder_ready,
-                                );
-                            }
-                            if close {
-                                break 'socket_read;
-                            }
-
-                            // TLS handshake/application responses generated while
-                            // consuming plaintext should not accumulate while we
-                            // continue draining the readable edge.
-                            drain_tls(sess, &mut close);
-                            if close {
-                                break 'socket_read;
-                            }
-                        }
-
-                        // One final flush covers data queued by the last processed
-                        // frame before read_tls reached WouldBlock.
-                        if !close {
-                            drain_tls(sess, &mut close);
-                        }
-                    }
-                }
-
-                if close {
-                    if let Some(mut s) = mio_sessions.remove(&token) {
-                        close_session_tls(&mut s);
-                        let _ = poll.registry().deregister(&mut s.socket);
-                        let _ = tarpit; // 认证失败立即释放资源；不再创建无界 tarpit OS 线程。
-                        on_conn_closed(
-                            s.client_session,
-                            s.tx_backend,
-                            s.session_epoch,
-                            s.brutal_applied,
-                        );
-                    }
-                }
-            }
-        }
-
-        // 先处理本轮所有可读事件，让刚到达的缺失帧有机会补洞；随后才执行超时
-        // 跳过。一个逻辑会话可能有多条连接落在同一 worker，只处理一次。
-        let mut seen_reorder = HashSet::new();
-        let reorder_sessions: Vec<_> = mio_sessions
-            .values()
-            .filter_map(|sess| sess.client_session.clone())
-            .filter(|session| session.rx_actor.is_none())
-            .filter(|session| seen_reorder.insert(Arc::as_ptr(session) as usize))
-            .collect();
-        for session in reorder_sessions {
-            reorder_ready.clear();
-            session
-                .reorder_buf
-                .lock()
-                .flush_timeout_into(&mut reorder_ready);
-            for ordered in reorder_ready.drain(..) {
-                if session.mac_bin != [0u8; 6] {
-                    core.vswitch.process_session_frame(
-                        &session.stat.client_id,
-                        session.mac_bin,
-                        ordered,
-                    );
-                } else {
-                    core.vswitch.process_frame(&session.stat.client_id, ordered);
-                }
-            }
-        }
-
-        // ===== 关闭定时器发现的会话连接 =====
-        closed_tokens.sort();
-        closed_tokens.dedup();
-        for t in closed_tokens {
-            if let Some(mut s) = mio_sessions.remove(&t) {
-                // 定时器发现的关闭：空闲超时、序号耗尽、epoch 不匹配、强踢、
-                // 写卡死、下行冲刷失败。握手拒绝等即时关闭走上面的 close 分支，
-                // 两处都补发 close_notify。
-                close_session_tls(&mut s);
-                let _ = poll.registry().deregister(&mut s.socket);
-                on_conn_closed(
-                    s.client_session,
-                    s.tx_backend,
-                    s.session_epoch,
-                    s.brutal_applied,
-                );
-            }
-        }
-    }
 }
 
 fn process_plain_frames(
@@ -2287,6 +2006,288 @@ fn flush_outbound(sess: &mut MioSession, close: &mut bool) {
     let mut written_batch = TxFrameTotals::default();
     let mut last_frame_start = None;
     sess.send_buf.clear();
+    // 控制帧优先：先排空有界探针队列，再拉取数据批次，避免持续数据流推迟 RTT/时钟探针。
+    // 队列容量固定为 33；本轮最多处理当前已排队的控制帧，随后进入数据批次。
+// 排空跨路径探针帧（RTT/时钟偏移，seq==0 控制帧）：与数据帧同批写出，探针在
+    // Write 前 patch send_ts（固定偏移）。对齐 Go writeProbe。
+    if let Some(probe_rx) = &sess.probe_rx {
+        while let Ok(payload) = probe_rx.try_recv() {
+            let start = sess.send_buf.len();
+            append_padded_frame_with_limit(
+                &mut sess.send_buf,
+                0,
+                &payload,
+                None,
+                sess.pad_record_limit,
+            );
+            let kind = payload.first().copied().unwrap_or(0);
+            if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_PROBE {
+                let now_ns = crate::rtt_probe::monotonic_ns();
+                crate::measurement_probe::patch_measurement_send_ts_at(&mut sess.send_buf, start, now_ns);
+            } else if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_REPLY {
+                let now_ns = crate::rtt_probe::monotonic_ns();
+                crate::measurement_probe::patch_measurement_reply_ts_at(&mut sess.send_buf, start, now_ns);
+            } else if kind == crate::protocol::CONTROL_KIND_CLOCK_PROBE {
+                let now_ns = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                crate::clock_offset::patch_clock_offset_send_ts_at(&mut sess.send_buf, start, now_ns);
+            }
+        }
+    }                append_padded_frame_with_limit(
+                    &mut sess.send_buf,
+                    0,
+                    &[],
+                    None,
+                    sess.pad_record_limit,
+                );
+                if sess.tls.writer().write_all(&sess.send_buf).is_ok() {
+                    sess.last_keepalive = Instant::now();
+                }
+            }
+
+            if let Some(c_sess) = &sess.client_session {
+                if c_sess.port.is_sequence_exhausted() {
+                    let mut epoch = c_sess.epoch_state.write();
+                    if !epoch.instance_id.starts_with("exhausted-") {
+                        epoch.instance_id = format!("exhausted-{}", gen_session_id());
+                        epoch.epoch = epoch.epoch.saturating_add(1);
+                        c_sess.stat.active_conns.store(0, Ordering::Release);
+                        warn!(
+                            "[{}] sequence space exhausted; forcing a fresh key epoch",
+                            c_sess.stat.client_id
+                        );
+                    }
+                    debug!("closing token {:?}: sequence space exhausted", token);
+                    closed_tokens.push(*token);
+                    continue;
+                }
+                if c_sess.epoch_state.read().epoch != sess.session_epoch {
+                    debug!("closing token {:?}: session epoch mismatch", token);
+                    closed_tokens.push(*token);
+                    continue;
+                }
+                if c_sess.stat.force_disconnect.load(Ordering::Relaxed) {
+                    debug!("closing token {:?}: forced disconnect", token);
+                    closed_tokens.push(*token);
+                    continue;
+                }
+            }
+
+            // 写积压超过 3s 视为对端卡死（对齐 Go datapathWriteTimeout）。
+            // 判定瞬间标记 stalled，调度器立即跳过该后端。
+            if let Some(stalled_at) = sess.write_stalled {
+                if stalled_at.elapsed() > Duration::from_secs(3) {
+                    debug!("closing token {:?}: TLS write stalled for >3s", token);
+                    if let Some(backend) = &sess.tx_backend {
+                        backend.scheduler.mark_stalled();
+                    }
+                    closed_tokens.push(*token);
+                    continue;
+                }
+            }
+
+            // 从端口通道拉帧成批发送（对齐 Go 下行写协程）。空闲会话在
+            // 无唤醒、无残留积压、无写阻塞时跳过，省掉一次队列锁往返；
+            // 有任何一项成立则必须 flush。
+            let wake_pending = sess
+                .tx_backend
+                .as_ref()
+                .and_then(|b| b.notify.as_ref())
+                .map(|n| n.pending())
+                .unwrap_or(false);
+            let mut close = false;
+            if wake_pending || sess.tx_leftover || sess.tls.wants_write()
+                || sess.write_stalled.is_some()
+            {
+                flush_outbound(sess, &mut close);
+            }
+            if close {
+                closed_tokens.push(*token);
+            }
+        }
+
+        // ===== 读事件与数据面 =====
+        for event in events.iter() {
+            let token = event.token();
+            if token == TOKEN_WAKE {
+                // 下行帧就绪：冲刷脏 Token 对应的会话（事件驱动路径）
+                while let Some(dirty) = dirty_tokens.pop() {
+                    if let Some(sess) = mio_sessions.get_mut(&dirty) {
+                        let mut close = false;
+                        flush_outbound(sess, &mut close);
+                        if close {
+                            closed_tokens.push(dirty);
+                        }
+                    }
+                }
+            } else if mio_sessions.contains_key(&token) {
+                let mut close = false;
+                let mut tarpit = false;
+
+                if event.is_readable() {
+                    let sess = mio_sessions.get_mut(&token).unwrap();
+                    // 第一层嗅探：明文首字节非 0x16 → 403
+                    if !sess.sniffed {
+                        let mut peek_buf = [0u8; 1];
+                        match sess.socket.peek(&mut peek_buf) {
+                            Ok(1) => {
+                                sess.sniffed = true;
+                                if peek_buf[0] != 0x16 {
+                                    serve_fallback_http(&mut sess.socket, false);
+                                    close = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if !close {
+                        // mio readiness is edge-triggered: keep servicing this fd
+                        // until the underlying socket itself returns WouldBlock.
+                        // Interleave every ciphertext read with rustls processing and
+                        // plaintext frame draining so neither rustls buffer can become
+                        // the reason we stop before reaching EAGAIN.
+                        'socket_read: loop {
+                            match sess.tls.read_tls(&mut sess.socket) {
+                                Ok(0) => {
+                                    debug!("closing token {:?}: tls.read_tls returned EOF", token);
+                                    close = true;
+                                    break 'socket_read;
+                                }
+                                Ok(_) => {
+                                    sess.last_rx = Instant::now();
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    break 'socket_read;
+                                }
+                                Err(e) => {
+                                    debug!("closing token {:?}: tls.read_tls failed: {}", token, e);
+                                    close = true;
+                                    break 'socket_read;
+                                }
+                            }
+
+                            if let Err(e) = sess.tls.process_new_packets() {
+                                debug!(
+                                    "closing token {:?}: tls.process_new_packets failed: {}",
+                                    token, e
+                                );
+                                if !sess.handshake_done {
+                                    serve_fallback_http(&mut sess.socket, false);
+                                }
+                                close = true;
+                                break 'socket_read;
+                            }
+
+                            // 第二层嗅探（对齐 Go peekBuf2 >= 0x20 检查）。
+                            if !sess.sniffed_inner {
+                                match sess.scanner.peek_first_byte() {
+                                    Some(b) if b >= 0x20 => {
+                                        let is_h2 = sess.tls.alpn_protocol() == Some(b"h2");
+                                        serve_fallback_http(&mut sess.tls.writer(), is_h2);
+                                        close = true;
+                                    }
+                                    Some(_) => sess.sniffed_inner = true,
+                                    None => {}
+                                }
+                            }
+
+                            if !close {
+                                process_plain_frames(
+                                    sess,
+                                    &core,
+                                    &mut close,
+                                    &mut tarpit,
+                                    &mut reorder_ready,
+                                );
+                            }
+                            if close {
+                                break 'socket_read;
+                            }
+
+                            // TLS handshake/application responses generated while
+                            // consuming plaintext should not accumulate while we
+                            // continue draining the readable edge.
+                            drain_tls(sess, &mut close);
+                            if close {
+                                break 'socket_read;
+                            }
+                        }
+
+                        // One final flush covers data queued by the last processed
+                        // frame before read_tls reached WouldBlock.
+                        if !close {
+                            drain_tls(sess, &mut close);
+                        }
+                    }
+                }
+
+                if close {
+                    if let Some(mut s) = mio_sessions.remove(&token) {
+                        close_session_tls(&mut s);
+                        let _ = poll.registry().deregister(&mut s.socket);
+                        let _ = tarpit; // 认证失败立即释放资源；不再创建无界 tarpit OS 线程。
+                        on_conn_closed(
+                            s.client_session,
+                            s.tx_backend,
+                            s.session_epoch,
+                            s.brutal_applied,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 先处理本轮所有可读事件，让刚到达的缺失帧有机会补洞；随后才执行超时
+        // 跳过。一个逻辑会话可能有多条连接落在同一 worker，只处理一次。
+        let mut seen_reorder = HashSet::new();
+        let reorder_sessions: Vec<_> = mio_sessions
+            .values()
+            .filter_map(|sess| sess.client_session.clone())
+            .filter(|session| session.rx_actor.is_none())
+            .filter(|session| seen_reorder.insert(Arc::as_ptr(session) as usize))
+            .collect();
+        for session in reorder_sessions {
+            reorder_ready.clear();
+            session
+                .reorder_buf
+                .lock()
+                .flush_timeout_into(&mut reorder_ready);
+            for ordered in reorder_ready.drain(..) {
+                if session.mac_bin != [0u8; 6] {
+                    core.vswitch.process_session_frame(
+                        &session.stat.client_id,
+                        session.mac_bin,
+                        ordered,
+                    );
+                } else {
+                    core.vswitch.process_frame(&session.stat.client_id, ordered);
+                }
+            }
+        }
+
+        // ===== 关闭定时器发现的会话连接 =====
+        closed_tokens.sort();
+        closed_tokens.dedup();
+        for t in closed_tokens {
+            if let Some(mut s) = mio_sessions.remove(&t) {
+                // 定时器发现的关闭：空闲超时、序号耗尽、epoch 不匹配、强踢、
+                // 写卡死、下行冲刷失败。握手拒绝等即时关闭走上面的 close 分支，
+                // 两处都补发 close_notify。
+                close_session_tls(&mut s);
+                let _ = poll.registry().deregister(&mut s.socket);
+                on_conn_closed(
+                    s.client_session,
+                    s.tx_backend,
+                    s.session_epoch,
+                    s.brutal_applied,
+                );
+            }
+        }
+    }
+
     // 命中批量上限时队列里可能还有帧：置 tx_leftover，供无新唤醒时的
     // 定时扫描补一轮 drain；drain 到队列为空则自动清除。
     let mut hit_drain_limit = false;
