@@ -479,7 +479,10 @@ impl RttProbeScheduler {
         let mut payload = Vec::new();
         crate::measurement_probe::append_measurement_probe_frame(&mut payload, state.epoch, nonce, reply_on as u32);
         if !b.push_probe(payload) {
-            // 通道满：放弃本次探针，移除 pending。
+            // Channel admission failure is local queue pressure, not network loss.
+            b.scheduler_state()
+                .probe_request_enqueue_rejects
+                .fetch_add(1, Ordering::Relaxed);
             state.pending.remove(&nonce);
         }
     }
@@ -575,7 +578,12 @@ impl RttProbeScheduler {
         crate::measurement_probe::append_measurement_reply_frame(
             &mut payload, fr.epoch, fr.nonce, fr.send_ts, fr.recv_at_ns,
         );
-        let _ = b.push_probe(payload);
+        if !b.push_probe(payload) {
+            // Keep reply-side admission failures separate from request failures.
+            b.scheduler_state()
+                .probe_reply_enqueue_rejects
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// 收到回包：查 nonce、算 RTT、更新 decayed-min 与 recent-typical、重算 fwd/ret。
