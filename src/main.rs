@@ -1203,10 +1203,10 @@ mod tests {
         let dir = std::env::temp_dir();
         let path = dir.join(format!("tlsvpn-brutal-rates-{}.json", std::process::id()));
 
-        let omitted = GO_CLIENT_CONFIG
-            .replace(",\n  \"brutal_up\": 100", "")
-            .replace(",\n  \"brutal_down\": 500", "");
-        std::fs::write(&path, &omitted).unwrap();
+        let mut omitted: serde_json::Value = serde_json::from_str(GO_CLIENT_CONFIG).unwrap();
+        omitted.as_object_mut().unwrap().remove("brutal_up");
+        omitted.as_object_mut().unwrap().remove("brutal_down");
+        std::fs::write(&path, serde_json::to_vec(&omitted).unwrap()).unwrap();
         let args = load_config_file(path.to_str().unwrap()).unwrap();
         assert_eq!(args.brutal_up, 100);
         assert_eq!(args.brutal_down, 500);
