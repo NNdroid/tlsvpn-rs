@@ -101,7 +101,12 @@ fn decayed_min_update(cur: u64, elapsed_ns: i64, sample: u64, decay_per_sec_ns: 
     }
     let mut cur = cur;
     if elapsed_ns > 0 {
-        cur = cur.saturating_add((elapsed_ns as u64) / 1_000_000_000 * decay_per_sec_ns);
+        // Preserve sub-second fractions. Sampling runs every 200ms, so dividing
+        // elapsed by 1s before multiplying would truncate every normal sample to 0.
+        let increment = (elapsed_ns as u128)
+            .saturating_mul(decay_per_sec_ns as u128)
+            / 1_000_000_000u128;
+        cur = cur.saturating_add(increment.min(u64::MAX as u128) as u64);
     }
     if sample < cur {
         cur = sample;
@@ -2008,6 +2013,21 @@ mod tests {
         assert_eq!(
             s.bdp_rate_bytes_per_sec.load(Ordering::Relaxed),
             70_000_000
+        );
+    }
+
+    #[test]
+    fn decayed_min_preserves_subsecond_decay_fraction() {
+        let decay_per_sec_ns = 500_000;
+        let mut floor = 10_000_000u64;
+        for _ in 0..4 {
+            floor = decayed_min_update(floor, 250_000_000, u64::MAX, decay_per_sec_ns);
+        }
+        assert_eq!(floor, 10_500_000);
+        // A lower observation still wins immediately.
+        assert_eq!(
+            decayed_min_update(floor, 250_000_000, 9_000_000, decay_per_sec_ns),
+            9_000_000
         );
     }
 
