@@ -2095,6 +2095,24 @@ mod tests {
     }
 
     #[test]
+    fn strict_latency_policy_keeps_single_path_under_high_pressure() {
+        let p = AdaptivePortState::default();
+        p.set_routing_algo("latency_strict");
+        let paths: Vec<_> = (0..4).map(|_| Arc::new(TestBackend::new(20_000))).collect();
+
+        // Multiple physical connections do not imply multipath scheduling:
+        // strict latency policy must keep exactly one selected backend active,
+        // even when aggregate queue pressure would open four paths in WFQ mode.
+        let chosen = p.pick(&paths, None, ACTIVE4_PRESSURE).unwrap();
+        assert!(paths[chosen].sched.active.load(Ordering::Relaxed));
+        assert_eq!(p.active_paths.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            paths.iter().filter(|b| b.sched.active.load(Ordering::Relaxed)).count(),
+            1
+        );
+    }
+
+    #[test]
     fn high_demand_stripes_equal_rtt_paths() {
         let p = AdaptivePortState::default();
         let paths: Vec<_> = (0..4).map(|_| Arc::new(TestBackend::new(20_000))).collect();
