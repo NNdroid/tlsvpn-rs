@@ -856,6 +856,7 @@ run_group() {
   impl_config "$scfg" server "$UNDERLAY_SRV:$PORT" \
     '"encrypt": true' \
     '"log_level": "debug"' \
+    '"routing_algo": "auto"' \
     "\"web\": {\"addr\": \"$WEB_ADDR\", \"bind\": \"all\", \"auth\": \"$WEB_AUTH\"}" \
     "\"tap\": \"$TAP_SRV\"" \
     "\"server\": {\"cert\": \"$SRV_DIR/e2e_cert.pem\", \"key\": \"$SRV_DIR/e2e_key.pem\", \"v4_cidr\": \"$SUBNET_V4\", \"v6_cidr\": \"fd77::/64\"}"
@@ -897,6 +898,7 @@ run_group() {
     impl_config "$ccfg" client "$UNDERLAY_SRV:$PORT" \
       '"encrypt": true' \
       '"log_level": "info"' \
+      '"routing_algo": "auto"' \
       "\"web\": {\"addr\": \"$WEB_ADDR\", \"bind\": \"all\", \"auth\": \"$WEB_AUTH\"}" \
       "\"tap\": \"$TAP_CLI\"" \
       "\"client\": {\"cert_sha256\": \"$fp\", \"insecure\": true, \"conns\": $PERF_CONNS}"
@@ -904,6 +906,7 @@ run_group() {
     impl_config "$ccfg" client "$UNDERLAY_SRV:$PORT" \
       '"encrypt": true' \
       '"log_level": "info"' \
+      '"routing_algo": "auto"' \
       "\"web\": {\"addr\": \"$WEB_ADDR\", \"bind\": \"all\", \"auth\": \"$WEB_AUTH\"}" \
       "\"tap\": \"$TAP_CLI\"" \
       "\"client\": {\"cert_sha256\": \"$fp\", \"conns\": $PERF_CONNS}"
