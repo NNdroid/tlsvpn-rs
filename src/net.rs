@@ -2375,7 +2375,18 @@ fn dispatch_loop(port: std::sync::Weak<AsyncPort>, rx: Receiver<FramePayload>) {
         let mut batch_bytes = frame.len() as u64;
         batch.push(frame);
         if rx.is_empty() && batch_bytes < DISPATCH_BATCH_MAX_BYTES {
-            std::thread::sleep(Duration::from_micros(DISPATCH_COALESCE_US));
+            // Give a sparse burst one bounded coalescing opportunity without
+            // imposing a fixed sleep on sustained traffic. A producer that
+            // supplies the next frame wakes this wait immediately; only an
+            // actually idle queue pays the full coalescing timeout.
+            if let Ok(f) = rx.recv_timeout(Duration::from_micros(DISPATCH_COALESCE_US)) {
+                if f.is_empty() {
+                    f.release();
+                } else {
+                    batch_bytes += f.len() as u64;
+                    batch.push(f);
+                }
+            }
         }
         while batch_bytes < DISPATCH_BATCH_MAX_BYTES {
             match rx.try_recv() {
