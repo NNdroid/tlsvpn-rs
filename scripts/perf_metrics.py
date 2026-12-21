@@ -111,7 +111,6 @@ def scheduler_active_windows(samples, ordered, max_gap_s=0.20):
     return result
 
 
-
 def scheduler_starved_paths(assigned, active_windows, real_payload=1 << 20,
                             min_active_s=1.5):
     """Identify sustained active windows that received less than real payload.
@@ -124,4 +123,22 @@ def scheduler_starved_paths(assigned, active_windows, real_payload=1 << 20,
         key for key, window in active_windows.items()
         if window["longest_active_s"] >= min_active_s
         and window.get("assigned_in_longest_active", assigned.get(key, 0)) < real_payload
+    ]
+
+
+def scheduler_participating_paths(assigned, min_payload=1 << 20, min_share=0.005):
+    """Return paths with meaningful transfer volume, excluding transition dust.
+
+    A fixed byte floor alone treats a few MiB of residual in-flight traffic as
+    a second participating path during a multi-GiB transfer. Require both the
+    absolute floor and a small transfer-relative share. Sustained active-but-
+    idle paths are checked independently by scheduler_starved_paths().
+    """
+    total = sum(max(0, int(value)) for value in assigned.values())
+    if total <= 0:
+        return []
+    threshold = max(min_payload, total * min_share)
+    return [
+        key for key, value in assigned.items()
+        if int(value) >= threshold
     ]
