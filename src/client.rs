@@ -2472,12 +2472,6 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
                     crate::measurement_probe::patch_measurement_send_ts_at(&mut send_buf, start, crate::rtt_probe::monotonic_ns());
                 } else if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_REPLY {
                     crate::measurement_probe::patch_measurement_reply_ts_at(&mut send_buf, start, crate::rtt_probe::monotonic_ns());
-                } else if kind == crate::protocol::CONTROL_KIND_CLOCK_PROBE {
-                    let now_ns = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos() as u64)
-                        .unwrap_or(0);
-                    crate::clock_offset::patch_clock_offset_send_ts_at(&mut send_buf, start, now_ns);
                 }
             }
             let w_start = Instant::now();
