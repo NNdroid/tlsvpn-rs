@@ -398,7 +398,7 @@ persist_perf_failure() {
 #      dust left on deactivated paths does not count),
 #   2. every path the scheduler marks active must be participating — an
 #      active-but-starved path is a real scheduling defect,
-#   3. with >= 2 participating paths, none may hold > 80% of the bytes; a lone
+#   3. with >= 2 participating paths, none may hold > 96% of the bytes; a lone
 #      active path is the scheduler's deliberate low-demand concentration.
 # ---------------------------------------------------------------------------
 runtime_diag() {
