@@ -438,7 +438,8 @@ scheduler_diag() {
   ip netns exec "$([[ "$role" == client ]] && echo "$NS_CLI" || echo "$NS_SRV")" \
     env PYTHONPATH="$(dirname "$PERF_METRICS_SCRIPT")" python3 - "$PERF_CONNS" "$role" "$samples_file" <<'PY'
 import json, sys
-from perf_metrics import (scheduler_active_windows, scheduler_participating_paths,\n                          scheduler_starved_paths)
+from perf_metrics import (scheduler_active_windows, scheduler_participating_paths,
+                          scheduler_starved_paths)
 want, role, path = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 raw = []
 with open(path, encoding="utf-8") as f:
