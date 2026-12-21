@@ -438,7 +438,7 @@ scheduler_diag() {
   ip netns exec "$([[ "$role" == client ]] && echo "$NS_CLI" || echo "$NS_SRV")" \
     env PYTHONPATH="$(dirname "$PERF_METRICS_SCRIPT")" python3 - "$PERF_CONNS" "$role" "$samples_file" <<'PY'
 import json, sys
-from perf_metrics import scheduler_active_windows, scheduler_starved_paths
+from perf_metrics import (scheduler_active_windows, scheduler_participating_paths,\n                          scheduler_starved_paths)
 want, role, path = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 raw = []
 with open(path, encoding="utf-8") as f:
@@ -493,7 +493,7 @@ for key in ordered:
     print(f"[netperf] scheduler path {key}: active_samples={len(active_rows)} "
           f"longest_active_s={active_windows[key]['longest_active_s']:.3f} "
           f"assigned_delta={assigned.get(key, 0)} inputs={json.dumps(summary, sort_keys=True)}")
-participating = [key for key in ordered if assigned[key] >= real_payload]
+participating = scheduler_participating_paths(assigned, min_payload=real_payload, min_share=0.005)
 # The active flag is a scheduler snapshot, not a promise that a path receives
 # payload immediately. During adaptive set transitions a path can remain
 # active briefly while in-flight work drains elsewhere. Treat it as starved
