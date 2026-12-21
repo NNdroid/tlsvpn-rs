@@ -1188,29 +1188,7 @@ pub fn start_client(args: &Args, config_path: &str, ctx: Arc<RuntimeCtx>) -> Res
         }),
         Box::new(move || probe_min_half),
     );
-    let clock_offset = crate::probe_scheduler::ClockOffsetScheduler::new(
-        Box::new({
-            let ci = conn_infos.clone();
-            move |i: usize| {
-                ci.get(i).and_then(|c| {
-                    c.backend
-                        .lock()
-                        .as_ref()
-                        .map(|b| b.clone() as Arc<dyn crate::probe_scheduler::ProbeTarget>)
-                })
-            }
-        }),
-        Box::new({
-            let ci = conn_infos.clone();
-            move || {
-                ci.iter()
-                    .enumerate()
-                    .filter(|(_, c)| c.backend.lock().is_some())
-                    .map(|(i, _)| i)
-                    .collect()
-            }
-        }),
-    );
+
 
     // 冷启动回带：状态文件按 client_id（MAC+PSK 派生）绑定，配置变更后旧令牌
     // 自动失效；带上令牌的第一次握手就能接回既有会话，不必等 120 秒销毁期。
@@ -1269,7 +1247,7 @@ pub fn start_client(args: &Args, config_path: &str, ctx: Arc<RuntimeCtx>) -> Res
         conn_infos,
         socks5: socks5.clone(),
         rtt_probe: Mutex::new(Some(rtt_probe)),
-        clock_offset: Mutex::new(Some(clock_offset)),
+        clock_offset: Mutex::new(None),
         probe_min_half_rtt_us: probe_min_half,
         tx_bytes: AtomicU64::new(0),
         rx_bytes: AtomicU64::new(0),
@@ -1297,18 +1275,7 @@ pub fn start_client(args: &Args, config_path: &str, ctx: Arc<RuntimeCtx>) -> Res
     };
     let client = Arc::new(client);
 
-    // 注入会话级双向时钟偏移 θ 读取器（供连接快照暴露收敛状态；对齐 Go
-    // SetClockOffsetTheta）。θ 由探针调度器发布，快照路径读取并发布到后端原子。
-    tx_port.set_clock_offset_theta({
-        let cl = client.clone();
-        move || {
-            cl.clock_offset
-                .lock()
-                .as_ref()
-                .map(|c| c.theta_ns())
-                .unwrap_or((0, 0, false))
-        }
-    });
+    // v7 不发布旧四时间戳时钟偏移估计；绝对单向时延保持 unavailable。
 
     crate::api::start_dashboard_sampler(client.clone(), ctx.clone());
 
@@ -1715,12 +1682,6 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
             r.enable();
         }
     }
-    if resp.clock_offset {
-        if let Some(c) = cl.clock_offset.lock().as_ref() {
-            c.enable();
-        }
-    }
-
     // TLS + TLSVPN 握手都已完成，现在才启用 Brutal。优先采用服务端裁剪后的
     // group 总预算；若对端未返回 group 语义，则兼容旧端，按本地逐连接预算应用。
     if cl.brutal && client_tx_rate_bps > 0 && cl.socks5.is_none() {
