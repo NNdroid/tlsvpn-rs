@@ -3160,41 +3160,7 @@ fn handle_handshake(
             );
             *c_sess.rtt_probe.lock() = Some(rtt);
         }
-        if c_sess.clock_offset.lock().is_none() {
-            let s = c_sess.clone();
-            let clock = crate::probe_scheduler::ClockOffsetScheduler::new(
-                Box::new({
-                    let s2 = s.clone();
-                    move |i: usize| {
-                        s2.conn_registry.lock().get(&i).map(|b| {
-                            b.clone() as Arc<dyn crate::probe_scheduler::ProbeTarget>
-                        })
-                    }
-                }),
-                Box::new({
-                    let s2 = s.clone();
-                    move || {
-                        let mut v: Vec<usize> =
-                            s2.conn_registry.lock().keys().copied().collect();
-                        v.sort_unstable();
-                        v
-                    }
-                }),
-            );
-            *c_sess.clock_offset.lock() = Some(clock);
-        }
-        // 注入会话级双向时钟偏移 θ 读取器到会话端口（快照暴露；对齐 Go
-        // server.go SetClockOffsetTheta）。θ 由探针调度器发布，快照路径发布到后端原子。
-        c_sess.port.set_clock_offset_theta({
-            let s = c_sess.clone();
-            move || {
-                s.clock_offset
-                    .lock()
-                    .as_ref()
-                    .map(|c| c.theta_ns())
-                    .unwrap_or((0, 0, false))
-            }
-        });
+        // v7 不创建旧四时间戳时钟偏移估计器；会话字段保持 None。
         if req.rtt_probe {
             if let Some(r) = c_sess.rtt_probe.lock().as_ref() {
                 r.enable();
