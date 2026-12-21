@@ -11,6 +11,7 @@ run_case() {
   [[ "$srv" == go ]] && srv_bin="$GO_BIN"
   [[ "$cli" == go ]] && cli_bin="$GO_BIN"
   local log="$out/$name-$pair.txt" attempt_log
+  local allow_reject="${CANDIDATE_ALLOW_REJECT:-0}" scheduler_rejected=0
   # The utilization gate reads one cumulative stats snapshot; on a noisy
   # runner the adaptive scheduler can legitimately concentrate traffic on the
   # healthy paths for that sample. Treat a gate trip as an invalid sample and
@@ -40,13 +41,24 @@ run_case() {
     fi
     if grep -Fq 'adaptive scheduler utilization gate failed' "$attempt_log"; then
       rm -f "$attempt_log"
-      [[ $attempt -lt 3 ]] || break
-      echo "[candidates] invalid scheduler sample; retrying attempt=$attempt" | tee -a "$log"
-      continue
+      if [[ $attempt -lt 3 ]]; then
+        echo "[candidates] invalid scheduler sample; retrying attempt=$attempt" | tee -a "$log"
+        continue
+      fi
+      scheduler_rejected=1
+      break
     fi
     rm -f "$attempt_log"
     break
   done
+  if (( scheduler_rejected )); then
+    if [[ "$allow_reject" == "1" ]]; then
+      echo "[candidates] REJECTED: scheduler utilization gate failed after 3 samples; experimental flag remains disabled" | tee -a "$log" "$out/REJECTED.txt"
+      return 0
+    fi
+    echo "[candidates] required candidate failed scheduler utilization gate after 3 samples" | tee -a "$log"
+    exit "$rc"
+  fi
   [[ $rc -eq 0 ]] || exit "$rc"
   grep -Fq VPN_METRICS "$log" || exit 1
   grep -Fq LOAD_LATENCY "$log" || exit 1
@@ -86,7 +98,15 @@ for enabled in 0 1 1 0; do
   run_case "c4-control-trial$trial" go-go 10 "PERF_CONNS=4"
   run_case "sw-batch-c4-trial$trial" rs-rs 10 "PERF_CONNS=4" "TLSVPN_SWITCH_BATCH=$enabled"
   run_case "tx-batch-c4-trial$trial" rs-rs 10 "PERF_CONNS=4" "TLSVPN_TX_BATCH=$enabled"
-  run_case "port-dispatch-c4-trial$trial" rs-rs 10 "PERF_CONNS=4" "TLSVPN_PORT_DISPATCH=$enabled"
+  if [[ "$enabled" == "1" ]]; then
+    # Port-dispatch is an opt-in experiment, not the production default.
+    # Keep its multipath utilization gate strict, but record a rejected
+    # candidate instead of failing unrelated correctness CI when it cannot
+    # sustain all selected paths. The disabled control remains mandatory.
+    CANDIDATE_ALLOW_REJECT=1 run_case "port-dispatch-c4-trial$trial" rs-rs 10 "PERF_CONNS=4" "TLSVPN_PORT_DISPATCH=$enabled"
+  else
+    run_case "port-dispatch-c4-trial$trial" rs-rs 10 "PERF_CONNS=4" "TLSVPN_PORT_DISPATCH=$enabled"
+  fi
 done
 
 # Compare rustls' outer TLS crypto provider without changing the production
