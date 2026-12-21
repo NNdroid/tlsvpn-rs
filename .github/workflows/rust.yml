@@ -290,7 +290,7 @@ jobs:
         bash scripts/netperf_retry.sh bash scripts/net_perf_test.sh
 
     - name: Require every real-TAP matrix group
-      if: always()
+      if: ${{ !cancelled() }}
       run: |
         echo "rs/rs: ${{ steps.netperf_rs_rs.outcome }}"
         echo "rs/go: ${{ steps.netperf_rs_go.outcome }}"
@@ -306,7 +306,7 @@ jobs:
     # This distinguishes a single-path interoperability defect from a
     # multipath ordering/scheduling regression without masking the gate above.
     - name: Diagnose Go client to Rust server by connection count
-      if: always() && steps.netperf_rs_go.outcome != 'success'
+      if: ${{ !cancelled() && steps.netperf_rs_go.outcome != 'success' }}
       continue-on-error: true
       run: |
         for conns in 1 2 4; do
@@ -333,7 +333,7 @@ jobs:
     # must stay protocol-compatible with this Rust PR or diagnostics fail before
     # reaching the receive path being investigated.
     - name: Checkout pinned Go RX diagnostic source
-      if: always() && steps.netperf_rs_go.outcome != 'success'
+      if: ${{ !cancelled() && steps.netperf_rs_go.outcome != 'success' }}
       uses: actions/checkout@v4
       with:
         repository: NNdroid/tlsvpn
@@ -341,7 +341,7 @@ jobs:
         path: go-diag
 
     - name: Build and run Go RX delivery diagnostics (4 paths)
-      if: always() && steps.netperf_rs_go.outcome != 'success'
+      if: ${{ !cancelled() && steps.netperf_rs_go.outcome != 'success' }}
       continue-on-error: true
       run: |
         (cd go-diag && bash scripts/build.sh)
@@ -358,7 +358,7 @@ jobs:
     # The failing matrix group is Go server <- Rust client; keep the 4-path gate
     # strict and collect 1/2/4-path controls plus repeated 4-path samples.
     - name: Diagnose Rust client to Go server by connection count
-      if: always() && steps.netperf_go_rs.outcome != 'success'
+      if: ${{ !cancelled() && steps.netperf_go_rs.outcome != 'success' }}
       continue-on-error: true
       run: |
         for conns in 1 2 4; do
