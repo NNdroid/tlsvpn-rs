@@ -1,6 +1,10 @@
 import unittest
 
-from perf_metrics import scheduler_active_windows, scheduler_starved_paths
+from perf_metrics import (
+    scheduler_active_windows,
+    scheduler_participating_paths,
+    scheduler_starved_paths,
+)
 
 
 def snapshot(at, active, assigned):
@@ -72,6 +76,31 @@ class SchedulerActiveWindowTests(unittest.TestCase):
         windows = scheduler_active_windows(samples, ["path-a"])
         self.assertEqual(
             scheduler_starved_paths({"path-a": 3 << 20}, windows), []
+        )
+
+
+class SchedulerParticipationTests(unittest.TestCase):
+    def test_transition_dust_does_not_count_as_participating_path(self):
+        assigned = {
+            "dominant": 2_932_202_231,
+            "transition": 2_104_853,
+            "idle-a": 18_168,
+            "idle-b": 3_028,
+        }
+        self.assertEqual(
+            scheduler_participating_paths(assigned), ["dominant"]
+        )
+
+    def test_meaningful_secondary_path_is_counted(self):
+        assigned = {"fast": 970 << 20, "secondary": 30 << 20}
+        self.assertEqual(
+            set(scheduler_participating_paths(assigned)),
+            {"fast", "secondary"},
+        )
+
+    def test_zero_and_negative_assignments_are_ignored(self):
+        self.assertEqual(
+            scheduler_participating_paths({"a": 0, "b": -1}), []
         )
 
 
