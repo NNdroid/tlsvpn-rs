@@ -204,12 +204,6 @@ pub struct SchedulerBackendState {
     pub probe_reply_enqueue_rejects: AtomicU64,
     // 最近一次探针重算的 Unix 毫秒时刻（对齐 Go probeUpdatedAt；0=未收敛）。
     pub probe_updated_at: AtomicU64,
-    // 双向时钟偏移 θ（ns，客户端视角相对服务端）+ 不确定度 U（µs）+ 是否可信。
-    // 由 AsyncPort 的 set_clock_offset_theta 在快照前发布（对齐 Go
-    // schedulerConnJSON.clock_offset_*）；0/0/false=未收敛。
-    pub clock_offset_ns: AtomicI64,
-    pub clock_offset_unc_us: AtomicU64,
-    pub clock_offset_converged: AtomicBool,
     // oneWayMode：0=roundtrip 兼容（等价 rtt/2）、1=fwd（本端 egress）、2=ret。
     // 对齐 Go client.go 的 oneWayMode* 常量；egress 方向两端均为 fwd。
     pub one_way_mode: AtomicI32,
@@ -307,9 +301,6 @@ impl Default for SchedulerBackendState {
             probe_request_enqueue_rejects: AtomicU64::new(0),
             probe_reply_enqueue_rejects: AtomicU64::new(0),
             probe_updated_at: AtomicU64::new(0),
-            clock_offset_ns: AtomicI64::new(0),
-            clock_offset_unc_us: AtomicU64::new(0),
-            clock_offset_converged: AtomicBool::new(false),
             one_way_mode: AtomicI32::new(crate::routing_policy::ONE_WAY_MODE_FWD),
             ret_congest_us: AtomicI64::new(0),
             retrans_delta: AtomicU32::new(0),
@@ -592,9 +583,6 @@ impl SchedulerBackendState {
             probe_at_ms: self.probe_updated_at.load(Ordering::Relaxed),
             absolute_one_way_delay_available: false,
             clock_calibration_state: "unavailable".to_string(),
-            clock_offset_ns: self.clock_offset_ns.load(Ordering::Relaxed),
-            clock_offset_unc_us: self.clock_offset_unc_us.load(Ordering::Relaxed),
-            clock_offset_converged: self.clock_offset_converged.load(Ordering::Relaxed),
         }
     }
 
@@ -699,12 +687,6 @@ pub struct SchedulerSnapshot {
     pub probe_at_ms: u64,
     pub absolute_one_way_delay_available: bool,
     pub clock_calibration_state: String,
-    #[serde(skip_serializing_if = "is_zero_i64")]
-    pub clock_offset_ns: i64,
-    #[serde(skip_serializing_if = "is_zero")]
-    pub clock_offset_unc_us: u64,
-    #[serde(skip_serializing_if = "is_false")]
-    pub clock_offset_converged: bool,
 }
 
 fn is_zero(v: &u64) -> bool {
