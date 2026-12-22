@@ -2246,20 +2246,11 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
                                 }
                             }
 
-                            // 跨路径 RTT/时钟偏移探针（seq==0, kind 0x03-0x06）前置
-                            // 拦截，与 Go 读循环一致（server.go/client.go）：探针在
-                            // FEC 门控之前被拦截，即使无 FEC 会话也可用。协商后
-                            // 投递给调度器（非阻塞 on_frame），否则丢弃（防御性，
-                            // 绝不因探针断连）。
-                            if seq == 0 && crate::clock_offset::is_probe_payload(&data) {
-                                if crate::measurement_probe::is_measurement_probe_frame(&data) {
-                                    if let Some(r) = cl.rtt_probe.lock().as_ref() {
-                                        r.on_frame(&data, conn_index);
-                                    }
-                                } else if crate::clock_offset::is_clock_offset_frame(&data) {
-                                    if let Some(c) = cl.clock_offset.lock().as_ref() {
-                                        c.on_frame(&data, conn_index);
-                                    }
+                            // v7 配对测量探针在 FEC 门控之前分流；旧 v6
+                            // RTT/clock kinds 不匹配此识别器，必须进入严格控制解析并拒绝。
+                            if seq == 0 && crate::measurement_probe::is_measurement_probe_frame(&data) {
+                                if let Some(r) = cl.rtt_probe.lock().as_ref() {
+                                    r.on_frame(&data, conn_index);
                                 }
                                 release_frame_vec(data);
                                 continue;
