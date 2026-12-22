@@ -1439,6 +1439,17 @@ mod tests {
         let dec = FecDecoder::new(4, None);
         let mut sink = |_: u32, _: Arc<Vec<u8>>| {};
         assert!(dec.on_control(&[0x7f, 1, 2, 3], &mut sink).is_err());
+        for retired in [
+            crate::protocol::CONTROL_KIND_RTT_PROBE,
+            crate::protocol::CONTROL_KIND_RTT_REPLY,
+            crate::protocol::CONTROL_KIND_CLOCK_PROBE,
+            crate::protocol::CONTROL_KIND_CLOCK_REPLY,
+        ] {
+            assert!(
+                dec.on_control(&[retired], &mut sink).is_err(),
+                "retired v6 control kind 0x{retired:02x} was silently consumed by FEC"
+            );
+        }
         let mut bad = FecModeControl {
             generation: 1,
             op: FEC_MODE_SUSPEND,
