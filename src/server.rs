@@ -221,11 +221,9 @@ pub struct ClientSession {
     // 物理连接级计数；不能让后建立的一条失败连接覆盖此前成功连接的状态。
     pub brutal_applied_conns: AtomicU64,
     pub brutal_error: Mutex<String>,
-    // 跨路径探针调度器（每会话一组；握手协商 RTTProbe/ClockOffset 后 enable）。
-    // conn_registry 把"客户端声明下标"→Backend，与 Go server.go 的 session.conns
-    // + probeResolveConn/probeActiveConns 对齐（connIndex = req.BrutalConnIndex）。
+    // 跨路径 RTT 探针调度器（每会话一组）。
+    // conn_registry 将客户端声明的连接下标映射到对应 Backend。
     pub rtt_probe: Mutex<Option<Arc<crate::probe_scheduler::RttProbeScheduler>>>,
-    pub clock_offset: Mutex<Option<Arc<crate::probe_scheduler::ClockOffsetScheduler>>>,
     pub conn_registry: Mutex<std::collections::HashMap<usize, Arc<Backend>>>,
     pub probe_min_half_rtt_us: u64,
     // 0x07 active-paths 广播器只启动一次（会话首个连接创建时），后续连接复用
@@ -3053,7 +3051,6 @@ fn handle_handshake(
                 brutal_applied_conns: AtomicU64::new(0),
                 brutal_error: Mutex::new(String::new()),
                 rtt_probe: Mutex::new(None),
-                clock_offset: Mutex::new(None),
                 conn_registry: Mutex::new(std::collections::HashMap::new()),
                 probe_min_half_rtt_us: core.probe_min_half_rtt_us,
                 peer_active_bcast: std::sync::OnceLock::new(),
@@ -3217,7 +3214,6 @@ fn handle_handshake(
         fec_group: c_sess.fec_enc_k,
         // v7 配对方向性测量帧：仅在客户端请求且本端调度器已建立时启用。
         rtt_probe: req.rtt_probe,
-        clock_offset: false,
         encrypt: core.encrypt,
         enc_algo: response_enc_algo,
         enc_salt: response_enc_salt,
@@ -3304,9 +3300,6 @@ fn on_conn_closed(
             .retain(|_, b| !Arc::ptr_eq(b, &backend));
         if let Some(r) = c_sess.rtt_probe.lock().as_ref() {
             r.kick();
-        }
-        if let Some(c) = c_sess.clock_offset.lock().as_ref() {
-            c.kick();
         }
         if brutal_applied {
             let _ = c_sess.brutal_applied_conns.try_update(
