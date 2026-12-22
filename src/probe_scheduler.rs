@@ -629,7 +629,7 @@ impl RttProbeScheduler {
         let prev = state.recent.get(&key).copied().unwrap_or(0);
         if n == 1 || prev == 0 {
             // 首样本只建立基线不产出 typical：单个样本可能是离群值，等第二个样本
-            // 校准后才让 recent 参与排名（与 clockOffsetMinSamples 同思路）。
+            // 校准后才让 recent 参与排名，至少需要两个样本。
             state.recent.insert(key, sample_ns);
             state.recent_dev.insert(key, 0);
             return;
