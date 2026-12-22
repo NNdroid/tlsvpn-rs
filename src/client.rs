@@ -2599,9 +2599,6 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
     if let Some(r) = cl.rtt_probe.lock().as_ref() {
         r.kick();
     }
-    if let Some(c) = cl.clock_offset.lock().as_ref() {
-        c.kick();
-    }
     cl.live_conns.fetch_sub(1, Ordering::Relaxed);
     *ci.state.lock() = "retrying".into();
     linked_at.elapsed()
