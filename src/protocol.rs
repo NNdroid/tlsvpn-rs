@@ -11,8 +11,7 @@ pub const PROTOCOL_VERSION: i64 = 7;
 
 pub const CONTROL_KIND_FEC_PARITY: u8 = 0x01;
 pub const CONTROL_KIND_FEC_MODE: u8 = 0x02;
-// 跨路径 RTT 探针（去程/回程单向时延选路）与双向时钟偏移探针（解出参考连接
-// 不对称度的估计不再作为时钟校准；v7 使用配对单调时钟测量帧。
+// 旧 v6 RTT/clock probe kind 仅保留编号供 fail-closed 测试；v7 只接受 0x08/0x09。
 pub const CONTROL_KIND_RTT_PROBE: u8 = 0x03;
 pub const CONTROL_KIND_RTT_REPLY: u8 = 0x04;
 pub const CONTROL_KIND_CLOCK_PROBE: u8 = 0x05;
