@@ -470,9 +470,8 @@ pub struct Client {
     pub config: Arc<ClientConfig>,
     pub conn_infos: Arc<Vec<Arc<ConnInfo>>>,
     pub socks5: Option<Arc<Socks5Proxy>>,
-    // 跨路径探针调度器（每客户端一个；握手协商 RTTProbe/ClockOffset 后 enable）。
+    // 跨路径方向性 RTT 探针调度器（每客户端一个）。
     pub rtt_probe: Mutex<Option<Arc<crate::probe_scheduler::RttProbeScheduler>>>,
-    pub clock_offset: Mutex<Option<Arc<crate::probe_scheduler::ClockOffsetScheduler>>>,
     // probe_min_half_rtt_us 配置值：物理锚定下界（µs），探针调度器每次重算读取。
     pub probe_min_half_rtt_us: u64,
     // 面板统计
@@ -1247,7 +1246,6 @@ pub fn start_client(args: &Args, config_path: &str, ctx: Arc<RuntimeCtx>) -> Res
         conn_infos,
         socks5: socks5.clone(),
         rtt_probe: Mutex::new(Some(rtt_probe)),
-        clock_offset: Mutex::new(None),
         probe_min_half_rtt_us: probe_min_half,
         tx_bytes: AtomicU64::new(0),
         rx_bytes: AtomicU64::new(0),
@@ -1634,7 +1632,6 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
         },
         // v7 使用配对单调时钟测量帧；不再请求旧四时间戳时钟偏移探针。
         rtt_probe: true,
-        clock_offset: false,
         brutal_groups: true,
         brutal_total_tx: cl.brutal_up,
         brutal_total_rx: cl.brutal_down,
@@ -1990,9 +1987,6 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
     // 后端注册：事件驱动探针调度器立即发起一轮（对齐 Go 注册后 rttProbe.kick）。
     if let Some(r) = cl.rtt_probe.lock().as_ref() {
         r.kick();
-    }
-    if let Some(c) = cl.clock_offset.lock().as_ref() {
-        c.kick();
     }
 
     cl.live_conns.fetch_add(1, Ordering::Relaxed);
