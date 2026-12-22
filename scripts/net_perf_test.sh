@@ -155,7 +155,14 @@ impl_config() {
     printf '{\n  "mode": "%s",\n  "addr": "%s",\n  "psk": "%s"' "$mode" "$addr" "$PSK"
     local frag
     for frag in "$@"; do
-      [ -n "$frag" ] && printf ',\n  %s' "$frag"
+      [ -n "$frag" ] || continue
+      # Historical profile baselines may predate newer config keys. Keep the
+      # production schema strict; omit only the newer routing selector when
+      # explicitly profiling such a baseline binary.
+      if [[ "${PERF_OMIT_ROUTING_ALGO:-0}" == "1" && "$frag" == '"routing_algo":'* ]]; then
+        continue
+      fi
+      printf ',\n  %s' "$frag"
     done
     printf '\n}\n'
   } >"$out"
