@@ -41,12 +41,8 @@
   diagCols.forEach(function(list,c){
     const col=document.getElementById('diag-col-'+c);
     list.forEach(function(card){
-      // 单向时延卡片是 title=29（text(29)='各连接单向时延'）：θ/U 时钟偏移徽标
-      // 说明 fwd/ret 拆分的置信度，属于单向时延卡片。此前写成 title===9 把徽标
-      // 挂到了"连接与异常"卡片头上，单向时延卡片反而没有。
-      const badge=card.title===29?'<span id="diag-clk" class="dim" style="font-weight:400;font-size:11px;margin-left:8px"></span>':'';
       const art=document.createElement('article');art.className='diagnostic-card';
-      art.innerHTML='<h3 data-diag-title="'+card.title+'">'+badge+'</h3><div id="diag-body-'+card.i+'"></div>';
+      art.innerHTML='<h3 data-diag-title="'+card.title+'"></h3><div id="diag-body-'+card.i+'"></div>';
       col.append(art);
     });
   });
