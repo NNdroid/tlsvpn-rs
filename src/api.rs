@@ -1946,13 +1946,13 @@ mod tests {
     }
 
     #[test]
-    // Deliberately reject v5 payloads; there is no rolling-upgrade fallback.
-    fn handshake_response_requires_protocol_v6_server_proof() {
-        // v5 response shape has no server_proof and is intentionally rejected.
-        let v5_wire = r#"{"protocol_version":5,"success":true,"message":"OK","client_id":"c","ipv4":"10.0.0.2/24","ipv6":"fd00::2/80"}"#;
+    // Deliberately reject v6 payloads; protocol v7 has no rolling-upgrade fallback.
+    fn handshake_response_requires_protocol_v7_server_proof() {
+        // v6 response shape has no server_proof and is intentionally rejected.
+        let v6_wire = r#"{"protocol_version":6,"success":true,"message":"OK","client_id":"c","ipv4":"10.0.0.2/24","ipv6":"fd00::2/80"}"#;
         assert!(
-            serde_json::from_str::<HandshakeResp>(v5_wire).is_err(),
-            "a response without the mandatory v6 server_proof must be rejected"
+            serde_json::from_str::<HandshakeResp>(v6_wire).is_err(),
+            "a response without the mandatory v7 server_proof must be rejected"
         );
 
         let v6 = HandshakeResp {
