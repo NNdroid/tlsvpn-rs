@@ -420,6 +420,7 @@ jobs:
         run_profile_case baseline sudo -E env \
           BIN_SRV="$PWD/.zcode/tlsvpn-profile-baseline" BIN_CLI="$PWD/.zcode/tlsvpn-profile-baseline" \
           FLAVOR_SRV=rs FLAVOR_CLI=rs PERF_CONNS=1 IPERF_SECONDS=10 PERF_LATENCY=1 \
+          PERF_OMIT_ROUTING_ALGO=1 \
           PERF_PROFILE_DIR="$PWD/perf-results/rx-real-tap/profile-baseline" PERF_PROFILE_CPU=0 TLSVPN_ALLOC_PROFILE=1 \
           bash scripts/net_perf_test.sh
         # CPU stacks come from an uninstrumented binary: allocation counters
