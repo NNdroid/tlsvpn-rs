@@ -1990,20 +1990,12 @@ fn process_plain_frames(
                         }
                     }
 
-                    // 跨路径 RTT/时钟偏移探针（seq==0, kind 0x03-0x06）前置拦截，
-                    // 与 Go 读循环一致：探针在 FEC 门控之前被拦截，即使无 FEC 会话
-                    // 也可用。协商后投递给会话调度器（非阻塞 on_frame），否则丢弃
-                    // （防御性，绝不因探针断连）。
-                    if seq == 0 && crate::clock_offset::is_probe_payload(&data) {
+                    // v7 配对测量探针在 FEC 门控之前分流；旧 v6 RTT/clock
+                    // kinds 不匹配此识别器，必须进入严格控制解析并拒绝。
+                    if seq == 0 && crate::measurement_probe::is_measurement_probe_frame(&data) {
                         if let Some(c_sess) = &sess.client_session {
-                            if crate::measurement_probe::is_measurement_probe_frame(&data) {
-                                if let Some(r) = c_sess.rtt_probe.lock().as_ref() {
-                                    r.on_frame(&data, sess.conn_index);
-                                }
-                            } else if crate::clock_offset::is_clock_offset_frame(&data) {
-                                if let Some(c) = c_sess.clock_offset.lock().as_ref() {
-                                    c.on_frame(&data, sess.conn_index);
-                                }
+                            if let Some(r) = c_sess.rtt_probe.lock().as_ref() {
+                                r.on_frame(&data, sess.conn_index);
                             }
                         }
                         release_frame_vec(data);
