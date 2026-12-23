@@ -248,7 +248,9 @@ impl DirectionalVariationTracker {
     }
 
     fn remember_retired_epoch(&mut self, epoch: u32) {
-        if epoch == 0 { return; }
+        if epoch == 0 {
+            return;
+        }
         self.retired_epochs[self.retired_next] = epoch;
         self.retired_next = (self.retired_next + 1) % DIRECTIONAL_RETIRED_EPOCH_HISTORY;
         self.retired_count = (self.retired_count + 1).min(DIRECTIONAL_RETIRED_EPOCH_HISTORY);
@@ -412,6 +414,15 @@ mod tests {
         assert_eq!(variation.last.unwrap().epoch, 1, "stale epoch rewound variation tracker");
         assert_eq!(variation.count, 0);
         assert!(variation.observe(1, 2, 1_000_000_005, 1_000_000_015).is_some());
+
+        // A restarted peer may choose an unrelated random session epoch.
+        tracker.observe(0x8765_4321, 1, now + Duration::from_secs(2));
+        let session_snapshot = tracker.snapshot();
+        tracker.observe(1, 3, now + Duration::from_secs(2) + Duration::from_millis(1));
+        assert_eq!(tracker.snapshot(), session_snapshot, "retired session epoch rewound tracker");
+        variation.observe(0x8765_4321, 1, 20, 30);
+        assert_eq!(variation.observe(1, 3, 40, 50), None);
+        assert_eq!(variation.last.unwrap().epoch, 0x8765_4321);
     }
 
     #[test]
