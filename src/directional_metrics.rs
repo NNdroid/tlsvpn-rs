@@ -46,6 +46,7 @@ pub fn nearest_rank_percentile(values: &[u64], percentile: u8) -> Option<u64> {
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+pub const DIRECTIONAL_RETIRED_EPOCH_HISTORY: usize = 64;
 pub const DIRECTIONAL_REORDER_DEADLINE: Duration = Duration::from_secs(2);
 pub const DIRECTIONAL_SEQUENCE_HISTORY: u32 = 4096;
 
@@ -68,6 +69,9 @@ struct OverflowGap {
 
 pub struct DirectionalSequenceTracker {
     epoch: u32,
+    retired_epochs: [u32; DIRECTIONAL_RETIRED_EPOCH_HISTORY],
+    retired_count: usize,
+    retired_next: usize,
     highest: u32,
     seen: HashSet<u32>,
     missing: HashMap<u32, Instant>,
@@ -79,6 +83,9 @@ impl Default for DirectionalSequenceTracker {
     fn default() -> Self {
         Self {
             epoch: 0,
+            retired_epochs: [0; DIRECTIONAL_RETIRED_EPOCH_HISTORY],
+            retired_count: 0,
+            retired_next: 0,
             highest: 0,
             seen: HashSet::with_capacity(DIRECTIONAL_SEQUENCE_HISTORY as usize),
             missing: HashMap::with_capacity(64),
@@ -88,16 +95,34 @@ impl Default for DirectionalSequenceTracker {
     }
 }
 
-fn directional_epoch_is_newer(candidate: u32, current: u32) -> bool {\n    candidate.wrapping_sub(current) as i32 > 0\n}\n\nimpl DirectionalSequenceTracker {\n    pub fn snapshot(&self) -> DirectionalSequenceSnapshot { self.stats }
+impl DirectionalSequenceTracker {
+    fn has_retired_epoch(&self, epoch: u32) -> bool {
+        self.retired_epochs[..self.retired_count].contains(&epoch)
+    }
+
+    fn remember_retired_epoch(&mut self, epoch: u32) {
+        if epoch == 0 { return; }
+        self.retired_epochs[self.retired_next] = epoch;
+        self.retired_next = (self.retired_next + 1) % DIRECTIONAL_RETIRED_EPOCH_HISTORY;
+        self.retired_count = (self.retired_count + 1).min(DIRECTIONAL_RETIRED_EPOCH_HISTORY);
+    }
+
+    pub fn snapshot(&self) -> DirectionalSequenceSnapshot { self.stats }
 
     pub fn observe(&mut self, epoch: u32, sequence: u32, now: Instant) {
         if epoch == 0 || sequence == 0 { return; }
-        if self.epoch == 0 || directional_epoch_is_newer(epoch, self.epoch) {\n            self.epoch = epoch;
+        if self.epoch == 0 || self.epoch != epoch && !self.has_retired_epoch(epoch) {
+            self.remember_retired_epoch(self.epoch);
+            self.epoch = epoch;
             self.highest = 0;
             self.seen.clear();
             self.missing.clear();
             self.overflow_gaps.clear();
-            self.stats = DirectionalSequenceSnapshot::default();\n        } else if self.epoch != epoch {\n            return; // stale frame from a retired epoch\n        }\n        if self.seen.contains(&sequence) {
+            self.stats = DirectionalSequenceSnapshot::default();
+        } else if self.epoch != epoch {
+            return; // delayed frame from a recently retired session/sequence epoch
+        }
+        if self.seen.contains(&sequence) {
             self.stats.duplicates += 1;
             return;
         }
@@ -194,16 +219,36 @@ struct VariationSample { epoch: u32, sequence: u32, send_ns: u64, recv_ns: u64 }
 #[derive(Default)]
 pub struct DirectionalVariationTracker {
     last: Option<VariationSample>,
+    retired_epochs: [u32; DIRECTIONAL_RETIRED_EPOCH_HISTORY],
+    retired_count: usize,
+    retired_next: usize,
     pub count: u64,
     pub last_ns: i64,
     pub ewma_ns: i64,
 }
 
 impl DirectionalVariationTracker {
+    fn has_retired_epoch(&self, epoch: u32) -> bool {
+        self.retired_epochs[..self.retired_count].contains(&epoch)
+    }
+
+    fn remember_retired_epoch(&mut self, epoch: u32) {
+        if epoch == 0 { return; }
+        self.retired_epochs[self.retired_next] = epoch;
+        self.retired_next = (self.retired_next + 1) % DIRECTIONAL_RETIRED_EPOCH_HISTORY;
+        self.retired_count = (self.retired_count + 1).min(DIRECTIONAL_RETIRED_EPOCH_HISTORY);
+    }
+
     pub fn observe(&mut self, epoch: u32, sequence: u32, send_ns: u64, recv_ns: u64) -> Option<i64> {
         if epoch == 0 || sequence == 0 || send_ns == 0 || recv_ns == 0 { return None; }
         let current = VariationSample { epoch, sequence, send_ns, recv_ns };
-        let Some(previous) = self.last else { self.last = Some(current); return None; };\n        if previous.epoch != epoch {\n            if !directional_epoch_is_newer(epoch, previous.epoch) {\n                return None; // stale epoch must not replace the current baseline\n            }\n            self.last = Some(current);
+        let Some(previous) = self.last else { self.last = Some(current); return None; };
+        if previous.epoch != epoch {
+            if self.has_retired_epoch(epoch) {
+                return None; // stale epoch must not replace the current baseline
+            }
+            self.remember_retired_epoch(previous.epoch);
+            self.last = Some(current);
             self.count = 0;
             self.last_ns = 0;
             self.ewma_ns = 0;
@@ -332,25 +377,26 @@ mod tests {
     }
 
     #[test]
-    fn trackers_ignore_stale_epoch_after_rollover() {\n        assert!(directional_epoch_is_newer(1, u32::MAX));\n        assert!(!directional_epoch_is_newer(u32::MAX, 1));\n        let now = Instant::now();
+    fn trackers_ignore_stale_epoch_after_rollover() {
+        let now = Instant::now();
         let mut tracker = DirectionalSequenceTracker::default();
-        tracker.observe(10, 1, now);
-        tracker.observe(10, 3, now);
-        tracker.observe(11, 1, now + Duration::from_secs(1));
+        tracker.observe(u32::MAX, 1, now);
+        tracker.observe(u32::MAX, 3, now);
+        tracker.observe(1, 1, now + Duration::from_secs(1));
         let before = tracker.snapshot();
-        tracker.observe(10, 2, now + Duration::from_secs(1) + Duration::from_millis(1));
+        tracker.observe(u32::MAX, 2, now + Duration::from_secs(1) + Duration::from_millis(1));
         assert_eq!(tracker.snapshot(), before, "stale epoch rewound sequence tracker");
-        tracker.observe(11, 2, now + Duration::from_secs(1) + Duration::from_millis(2));
+        tracker.observe(1, 2, now + Duration::from_secs(1) + Duration::from_millis(2));
         assert_eq!(tracker.snapshot().received, 2, "current epoch did not continue");
 
         let mut variation = DirectionalVariationTracker::default();
-        assert_eq!(variation.observe(10, 1, 100, 200), None);
-        assert_eq!(variation.observe(10, 2, 1_000_000_100, 1_000_000_200), Some(0));
-        assert_eq!(variation.observe(11, 1, 5, 5), None);
-        assert_eq!(variation.observe(10, 3, 10, 10), None);
-        assert_eq!(variation.last.unwrap().epoch, 11, "stale epoch rewound variation tracker");
+        assert_eq!(variation.observe(u32::MAX, 1, 100, 200), None);
+        assert_eq!(variation.observe(u32::MAX, 2, 1_000_000_100, 1_000_000_200), Some(0));
+        assert_eq!(variation.observe(1, 1, 5, 5), None);
+        assert_eq!(variation.observe(u32::MAX, 3, 10, 10), None);
+        assert_eq!(variation.last.unwrap().epoch, 1, "stale epoch rewound variation tracker");
         assert_eq!(variation.count, 0);
-        assert!(variation.observe(11, 2, 1_000_000_005, 1_000_000_015).is_some());
+        assert!(variation.observe(1, 2, 1_000_000_005, 1_000_000_015).is_some());
     }
 
     #[test]
