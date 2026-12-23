@@ -332,8 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn trackers_ignore_stale_epoch_after_rollover() {
-        let now = Instant::now();
+    fn trackers_ignore_stale_epoch_after_rollover() {\n        assert!(directional_epoch_is_newer(1, u32::MAX));\n        assert!(!directional_epoch_is_newer(u32::MAX, 1));\n        let now = Instant::now();
         let mut tracker = DirectionalSequenceTracker::default();
         tracker.observe(10, 1, now);
         tracker.observe(10, 3, now);
