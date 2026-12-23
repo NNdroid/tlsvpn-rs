@@ -101,7 +101,9 @@ impl DirectionalSequenceTracker {
     }
 
     fn remember_retired_epoch(&mut self, epoch: u32) {
-        if epoch == 0 { return; }
+        if epoch == 0 {
+            return;
+        }
         self.retired_epochs[self.retired_next] = epoch;
         self.retired_next = (self.retired_next + 1) % DIRECTIONAL_RETIRED_EPOCH_HISTORY;
         self.retired_count = (self.retired_count + 1).min(DIRECTIONAL_RETIRED_EPOCH_HISTORY);
