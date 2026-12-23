@@ -218,7 +218,6 @@ impl DirectionalSequenceTracker {
 #[derive(Clone, Copy, Debug)]
 struct VariationSample { epoch: u32, sequence: u32, send_ns: u64, recv_ns: u64 }
 
-#[derive(Default)]
 pub struct DirectionalVariationTracker {
     last: Option<VariationSample>,
     retired_epochs: [u32; DIRECTIONAL_RETIRED_EPOCH_HISTORY],
@@ -227,6 +226,20 @@ pub struct DirectionalVariationTracker {
     pub count: u64,
     pub last_ns: i64,
     pub ewma_ns: i64,
+}
+
+impl Default for DirectionalVariationTracker {
+    fn default() -> Self {
+        Self {
+            last: None,
+            retired_epochs: [0; DIRECTIONAL_RETIRED_EPOCH_HISTORY],
+            retired_count: 0,
+            retired_next: 0,
+            count: 0,
+            last_ns: 0,
+            ewma_ns: 0,
+        }
+    }
 }
 
 impl DirectionalVariationTracker {
