@@ -1051,14 +1051,15 @@ impl AdaptivePortState {
     }
 
     #[inline]
-    fn healthy<B: AdaptiveBackend>(b: &B) -> bool {
-        // stalled 后端已被判定为不健康（读写失败/连续 RTT 采样失败），立即跳过，
-        // 不再把数据送进死路径（对齐 Go adaptive_multipath.go isStalled）。
+    fn healthy<B: AdaptiveBackend>(b: &B, min_queue_slots: usize) -> bool {
+        // Preserve two queue slots and require room for the complete batch.
+        // A path with one free slot cannot safely be marked active for an 8-frame
+        // batch: partial enqueue would route the tail through another backend.
         if b.scheduler_state().is_stalled() {
             return false;
         }
         let cap = b.scheduler_queue_capacity();
-        cap > 2 && b.scheduler_queue_len() < cap.saturating_sub(2)
+        cap.saturating_sub(b.scheduler_queue_len()) > min_queue_slots.saturating_add(1)
     }
 
     /// 所有后端均不可用（stalled/满队列/RTT 超限）时的兜底选路。优先选一条未
@@ -1079,15 +1080,26 @@ impl AdaptivePortState {
         preferred.filter(|i| *i < backends.len()).unwrap_or(0)
     }
 
-    /// Rust dispatches one VPNFrame at a time, so incoming_bytes is the frame
-    /// payload charge rather than Go's 12 KiB batch charge. All other policy is
-    /// intentionally identical to the validated Go scheduler.
+    /// Single-frame selection keeps the historical one-slot admission contract.
     pub fn pick<B: AdaptiveBackend>(
         &self,
         backends: &[Arc<B>],
         preferred: Option<usize>,
         incoming_bytes: u64,
     ) -> Option<usize> {
+        self.pick_with_min_queue_slots(backends, preferred, incoming_bytes, 1)
+    }
+
+    /// Select only paths that can accept the complete upcoming batch while
+    /// preserving the two reserved queue slots.
+    pub fn pick_with_min_queue_slots<B: AdaptiveBackend>(
+        &self,
+        backends: &[Arc<B>],
+        preferred: Option<usize>,
+        incoming_bytes: u64,
+        min_queue_slots: usize,
+    ) -> Option<usize> {
+        let min_queue_slots = min_queue_slots.max(1);
         if backends.is_empty() {
             self.active_paths.store(0, Ordering::Relaxed);
             return None;
@@ -1101,7 +1113,7 @@ impl AdaptivePortState {
         // 单后端快路径：跳过三遍全量扫描/ETA/排名（对齐 Go len==1 分支）。
         if backends.len() == 1 {
             let b = &backends[0];
-            if !Self::healthy(b.as_ref()) {
+            if !Self::healthy(b.as_ref(), min_queue_slots) {
                 let chosen = Self::fallback_idx(backends, preferred);
                 Self::commit_single(backends, chosen);
                 self.active_paths.store(1, Ordering::Relaxed);
@@ -1126,7 +1138,8 @@ impl AdaptivePortState {
         // 在 cwnd/(F+B)——门与 fwd 系排名键升级往返维度。交互区间保持纯 fwd：
         // 小批量交付时延仍由去程决定，慢回程不损交互时延。
         let rtt_mode = demand_rate >= ACTIVE2_RATE_BYTES_PER_SEC;
-        let (obs, min_rtt, max_rtt, reference_rate, healthy) = Self::scan_envelope(backends);
+        let (obs, min_rtt, max_rtt, reference_rate, healthy) =
+            Self::scan_envelope(backends, min_queue_slots);
         if healthy == 0 {
             let chosen = Self::fallback_idx(backends, preferred);
             Self::commit_single(backends, chosen);
@@ -1146,6 +1159,7 @@ impl AdaptivePortState {
             max_rtt,
             reference_rate,
             gate,
+            min_queue_slots,
         );
         if cands.is_empty() {
             // 全部后端被并发排除（唯一健康者在扫描间隙被 markStalled）：补齐成员
@@ -1187,6 +1201,7 @@ impl AdaptivePortState {
                     widened_rtt,
                     reference_rate,
                     gate,
+                    min_queue_slots,
                 );
                 Self::rank_candidates(&mut cands);
             }
@@ -1220,6 +1235,7 @@ impl AdaptivePortState {
     /// （可因包络放宽跑多次）与活跃目标计算复用。
     fn scan_envelope<B: AdaptiveBackend>(
         backends: &[Arc<B>],
+        min_queue_slots: usize,
     ) -> (Vec<EnvelopeObs>, u32, u64, u64, usize) {
         let mut obs: Vec<EnvelopeObs> = backends
             .iter()
@@ -1246,7 +1262,7 @@ impl AdaptivePortState {
         let mut healthy = 0usize;
         for (i, b) in backends.iter().enumerate() {
             let o = &mut obs[i];
-            if o.cap == 0 || o.q_len >= o.cap.saturating_sub(2) || o.stalled {
+            if o.cap.saturating_sub(o.q_len) <= min_queue_slots.saturating_add(1) || o.stalled {
                 continue;
             }
             o.alive = true;
@@ -1310,6 +1326,7 @@ impl AdaptivePortState {
         max_rtt: u64,
         reference_rate: u64,
         g: EnvelopeGate,
+        min_queue_slots: usize,
     ) -> Vec<Candidate> {
         let mut cands = Vec::with_capacity(backends.len());
         // 组内最大实测容量（饱和门控样本）：防饿地板的输入。BDP 下界不参与地板
@@ -1326,7 +1343,7 @@ impl AdaptivePortState {
             // 排除子原因（对齐 Go publishExcluded 的四类分列）：面板要回答的
             // 是"为什么没选它"。Rust 尚未镜像 Go 的排除原因观测位（前置欠账），
             // 仅做排除动作。
-            if o.cap == 0 || o.q_len >= o.cap.saturating_sub(2) || o.stalled {
+            if o.cap.saturating_sub(o.q_len) <= min_queue_slots.saturating_add(1) || o.stalled {
                 st.active.store(false, Ordering::Relaxed);
                 st.virtual_finish_ns.store(0, Ordering::Relaxed);
                 continue;
@@ -1714,6 +1731,24 @@ mod tests {
         b
     }
 
+    #[test]
+    fn batch_pick_excludes_backend_without_full_batch_headroom() {
+        let p = AdaptivePortState::default();
+        let almost_full = Arc::new(TestBackend::new(5_000));
+        // Capacity 32, free slots 9: insufficient for 8 frames plus 2 reserved.
+        almost_full.q_len.store(23, Ordering::Relaxed);
+        let ready = Arc::new(TestBackend::new(10_000));
+        let backends = vec![almost_full.clone(), ready.clone()];
+
+        let picked = p
+            .pick_with_min_queue_slots(&backends, None, ACTIVE4_PRESSURE, 8)
+            .unwrap();
+
+        assert_eq!(picked, 1, "batch must avoid a path without full-batch headroom");
+        assert!(!almost_full.sched.active.load(Ordering::Relaxed));
+        assert!(ready.sched.active.load(Ordering::Relaxed));
+    }
+
     // ---- 移植 Go adaptive_switch_test.go（单向时延切换/滞回/冷路径） ----
 
     /// 切换核心：当前活跃路径之外存在 egress 单向时延显著更好（> 滞回 slack）
@@ -1889,7 +1924,7 @@ mod tests {
         let backends = vec![Arc::new(cold), Arc::new(measured)];
         let p = AdaptivePortState::default();
         let (obs, min_rtt, max_rtt, reference_rate, _healthy) =
-            AdaptivePortState::scan_envelope(&backends);
+            AdaptivePortState::scan_envelope(&backends, 1);
         let gate = EnvelopeGate { rtt_mode: false, ret_window_us: 20_000 };
         let mut cands = p.build_candidates(
             crate::routing_policy::routing_policy_for_code(0),
@@ -1900,6 +1935,7 @@ mod tests {
             max_rtt,
             reference_rate,
             gate,
+            1,
         );
         AdaptivePortState::rank_candidates(&mut cands);
         assert_eq!(cands[0].idx, 1, "measured path must rank first");
@@ -1919,7 +1955,7 @@ mod tests {
         let backends = vec![Arc::new(b)];
         let p = AdaptivePortState::default();
         let (obs, min_rtt, max_rtt, reference_rate, _healthy) =
-            AdaptivePortState::scan_envelope(&backends);
+            AdaptivePortState::scan_envelope(&backends, 1);
         let gate = EnvelopeGate { rtt_mode: false, ret_window_us: 20_000 };
         let cands = p.build_candidates(
             crate::routing_policy::routing_policy_for_code(0),
@@ -1930,6 +1966,7 @@ mod tests {
             max_rtt,
             reference_rate,
             gate,
+            1,
         );
         // 单位 2ms：2 次超时 = 4ms，3 段重传 = 6ms，合计罚时 10ms（未触顶）。
         let mut clean = TestBackend::new(50_000);
@@ -1937,7 +1974,7 @@ mod tests {
         clean.sched.rate_bytes_per_sec.store(30_000_000, Ordering::Relaxed);
         let base = {
             let backends2 = vec![Arc::new(clean)];
-            let (obs2, min_rtt2, max_rtt2, ref2, _) = AdaptivePortState::scan_envelope(&backends2);
+            let (obs2, min_rtt2, max_rtt2, ref2, _) = AdaptivePortState::scan_envelope(&backends2, 1);
             p.build_candidates(
                 crate::routing_policy::routing_policy_for_code(0),
                 &obs2,
@@ -1947,6 +1984,7 @@ mod tests {
                 max_rtt2,
                 ref2,
                 gate,
+                1,
             )[0]
             .base_us
         };
@@ -1956,7 +1994,7 @@ mod tests {
         );
         // 0 = 显式禁用。
         p.set_sched_health_penalty_us(0);
-        let (obs3, min_rtt3, max_rtt3, ref3, _) = AdaptivePortState::scan_envelope(&backends);
+        let (obs3, min_rtt3, max_rtt3, ref3, _) = AdaptivePortState::scan_envelope(&backends, 1);
         let cands3 = p.build_candidates(
             crate::routing_policy::routing_policy_for_code(0),
             &obs3,
@@ -1966,6 +2004,7 @@ mod tests {
             max_rtt3,
             ref3,
             gate,
+            1,
         );
         assert_eq!(cands3[0].base_us, base);
     }
