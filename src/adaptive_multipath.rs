@@ -1084,6 +1084,11 @@ impl AdaptivePortState {
         }) {
             return i;
         }
+        if let Some(p) = preferred.filter(|i| *i < backends.len()) {
+            if has_room(backends[p].as_ref()) {
+                return p;
+            }
+        }
         if let Some(i) = backends.iter().position(|b| has_room(b.as_ref())) {
             return i;
         }
@@ -2202,9 +2207,9 @@ mod tests {
     #[test]
     fn stalled_backend_is_unhealthy() {
         let b = TestBackend::new(20_000);
-        assert!(AdaptivePortState::healthy(&b));
+        assert!(AdaptivePortState::healthy(&b, 1));
         b.sched.mark_stalled();
-        assert!(!AdaptivePortState::healthy(&b));
+        assert!(!AdaptivePortState::healthy(&b, 1));
     }
 
     #[test]
