@@ -647,10 +647,22 @@ pub fn get_tcp_rtt<S: AsRawFd>(_stream: &S) -> std::io::Result<u32> {
 /// 路由查找，必须在 connect 之前设置）。仅 Linux 实现。
 #[cfg(target_os = "linux")]
 pub fn dial_with_mark(host: &str, port: u16, mark: i32) -> std::io::Result<std::net::TcpStream> {
+    dial_with_mark_from(host, port, mark, None, None)
+}
+
+/// 直连拨号：依次设置 SO_MARK、可选 bind(src_port) 和可选 connect 超时。
+#[cfg(target_os = "linux")]
+pub fn dial_with_mark_from(
+    host: &str,
+    port: u16,
+    mark: i32,
+    src_port: Option<u16>,
+    timeout: Option<std::time::Duration>,
+) -> std::io::Result<std::net::TcpStream> {
     use std::net::ToSocketAddrs;
     use std::os::unix::io::FromRawFd;
 
-    if mark <= 0 {
+    if mark <= 0 && src_port.unwrap_or(0) == 0 && timeout.is_none() {
         return std::net::TcpStream::connect((host, port));
     }
     let addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
@@ -670,24 +682,90 @@ pub fn dial_with_mark(host: &str, port: u16, mark: i32) -> std::io::Result<std::
                 last_err = std::io::Error::last_os_error();
                 continue;
             }
-            let mark_val: libc::c_int = mark;
-            if libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_MARK,
-                &mark_val as *const _ as *const _,
-                std::mem::size_of_val(&mark_val) as libc::socklen_t,
-            ) != 0
-            {
-                libc::close(fd);
-                last_err = std::io::Error::last_os_error();
-                continue;
+            if mark > 0 {
+                let mark_val: libc::c_int = mark;
+                if libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_MARK,
+                    &mark_val as *const _ as *const _,
+                    std::mem::size_of_val(&mark_val) as libc::socklen_t,
+                ) != 0
+                {
+                    libc::close(fd);
+                    last_err = std::io::Error::last_os_error();
+                    continue;
+                }
             }
-            let (sa, sa_len) = sockaddr_of(addr);
-            if libc::connect(fd, &sa as *const _ as *const _, sa_len) != 0 {
-                libc::close(fd);
-                last_err = std::io::Error::last_os_error();
-                continue;
+            if let Some(sp) = src_port.filter(|&p| p > 0) {
+                let bind_addr = crate::ecmp_dialer::unspecified_bind_addr(addr, sp);
+                let (bsa, bsa_len) = sockaddr_of(bind_addr);
+                if libc::bind(fd, &bsa as *const _ as *const _, bsa_len) != 0 {
+                    libc::close(fd);
+                    last_err = std::io::Error::last_os_error();
+                    continue;
+                }
+            }
+            if let Some(t) = timeout {
+                let flags = libc::fcntl(fd, libc::F_GETFL, 0);
+                if flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+                let (sa, sa_len) = sockaddr_of(addr);
+                let rc = libc::connect(fd, &sa as *const _ as *const _, sa_len);
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::EINPROGRESS) {
+                        libc::close(fd);
+                        last_err = err;
+                        continue;
+                    }
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let ms = t.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+                    let prc = libc::poll(&mut pfd, 1, ms);
+                    if prc <= 0 {
+                        libc::close(fd);
+                        last_err = if prc == 0 {
+                            std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout")
+                        } else {
+                            std::io::Error::last_os_error()
+                        };
+                        continue;
+                    }
+                    let mut so_err: libc::c_int = 0;
+                    let mut so_len = std::mem::size_of_val(&so_err) as libc::socklen_t;
+                    if libc::getsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        &mut so_err as *mut _ as *mut _,
+                        &mut so_len,
+                    ) != 0
+                        || so_err != 0
+                    {
+                        libc::close(fd);
+                        last_err = if so_err != 0 {
+                            std::io::Error::from_raw_os_error(so_err)
+                        } else {
+                            std::io::Error::last_os_error()
+                        };
+                        continue;
+                    }
+                }
+                if flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, flags);
+                }
+            } else {
+                let (sa, sa_len) = sockaddr_of(addr);
+                if libc::connect(fd, &sa as *const _ as *const _, sa_len) != 0 {
+                    libc::close(fd);
+                    last_err = std::io::Error::last_os_error();
+                    continue;
+                }
             }
             return Ok(std::net::TcpStream::from_raw_fd(fd));
         }
@@ -725,6 +803,29 @@ fn sockaddr_of(addr: std::net::SocketAddr) -> (libc::sockaddr_storage, libc::soc
 
 #[cfg(not(target_os = "linux"))]
 pub fn dial_with_mark(host: &str, port: u16, _mark: i32) -> std::io::Result<std::net::TcpStream> {
+    std::net::TcpStream::connect((host, port))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn dial_with_mark_from(
+    host: &str,
+    port: u16,
+    _mark: i32,
+    _src_port: Option<u16>,
+    timeout: Option<std::time::Duration>,
+) -> std::io::Result<std::net::TcpStream> {
+    use std::net::ToSocketAddrs;
+    if let Some(t) = timeout {
+        let addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
+        let mut last_err = std::io::Error::new(std::io::ErrorKind::Other, "no addresses");
+        for addr in addrs {
+            match std::net::TcpStream::connect_timeout(&addr, t) {
+                Ok(s) => return Ok(s),
+                Err(e) => last_err = e,
+            }
+        }
+        return Err(last_err);
+    }
     std::net::TcpStream::connect((host, port))
 }
 

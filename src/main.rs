@@ -21,6 +21,7 @@ pub mod client_state;
 pub mod directional_metrics;
 pub mod measurement_probe;
 pub mod crypto;
+pub mod ecmp_dialer;
 pub mod fec;
 pub mod frame;
 pub mod mcp_access;
@@ -86,6 +87,7 @@ pub struct Args {
     pub conns: i32,
     pub fec: bool,
     pub fec_group: i64,
+    pub ecmp: crate::ecmp_dialer::EcmpConfig,
     pub web: String,
     pub web_auth: String,
     pub web_bind: String,
@@ -287,6 +289,8 @@ struct ClientConfigFile {
     conns: i32,
     fec: bool,
     fec_group: i64,
+    #[serde(default)]
+    ecmp: crate::ecmp_dialer::EcmpConfig,
 }
 
 /// 读取 JSON 配置并填充默认值（对齐 Go loadConfigFile + applyDefaults）
@@ -310,6 +314,7 @@ fn load_config_file(path: &str) -> Result<Args, String> {
     if cfg.mode == "client" {
         crate::net::validate_source_rules(&mut cfg.client.source_rules)
             .map_err(|e| format!("parse config {}: {}", path, e))?;
+        cfg.client.ecmp.apply_defaults();
     }
 
     // 区间默认取协议边界，即未配置时不额外限制
@@ -449,6 +454,7 @@ fn load_config_file(path: &str) -> Result<Args, String> {
         } else {
             cfg.client.fec_group
         },
+        ecmp: cfg.client.ecmp,
         // 调度/FEC 策略（对齐 Go config.go applyDefaults）
         routing_algo: if cfg.routing_algo.is_empty() {
             "auto".into()
@@ -741,6 +747,7 @@ fn validate_args(args: &Args) -> Result<(), String> {
         if !(2..=64).contains(&args.fec_group) {
             return Err("client fec_group must be in [2, 64]".into());
         }
+        args.ecmp.validate(args.conns)?;
         if args.fwmark < 0 {
             return Err("client fwmark must be >= 0".into());
         }
