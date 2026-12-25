@@ -138,6 +138,7 @@ HAVE_AWK=$(command -v awk || true)
 SRV_DIR=""
 PIDS=()
 CAPTURE_PIDS=()
+CLI_WATCHDOG_PID=""
 
 # Generate a JSON config for either implementation — both are config-file-only
 # since 2026-09-19 (their command-line flags were removed; launch with -c),
@@ -169,6 +170,7 @@ impl_config() {
 }
 
 cleanup() {
+  if [[ -n "$CLI_WATCHDOG_PID" ]]; then kill "$CLI_WATCHDOG_PID" 2>/dev/null || true; wait "$CLI_WATCHDOG_PID" 2>/dev/null || true; CLI_WATCHDOG_PID=""; fi
   for p in "${CAPTURE_PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done
   for p in "${CAPTURE_PIDS[@]:-}"; do wait "$p" 2>/dev/null || true; done
   if [[ -n "${PERF_PROFILE_DIR:-}" && -d "$SRV_DIR" ]]; then
@@ -921,7 +923,24 @@ run_group() {
   fi
   ip netns exec "$NS_CLI" "$BIN_CLI" -c "$ccfg" > "$SRV_DIR/cli.log" 2>&1 &
   local cli_tunnel_pid=$!
-  PIDS+=($!)
+  PIDS+=("$cli_tunnel_pid")
+  # Keep the client process log when it aborts asynchronously during long
+  # real-TAP runs. Previously the EXIT trap removed SRV_DIR before the failure
+  # artifact could include cli.log, leaving only Bash's generic "Aborted".
+  (
+    while kill -0 "$cli_tunnel_pid" 2>/dev/null; do
+      state=$(ps -o stat= -p "$cli_tunnel_pid" 2>/dev/null | tr -d '[:space:]')
+      [[ "$state" == Z* ]] && break
+      sleep 0.2
+    done
+    state=$(ps -o stat= -p "$cli_tunnel_pid" 2>/dev/null | tr -d '[:space:]')
+    if [[ "$state" == Z* ]] || ! kill -0 "$cli_tunnel_pid" 2>/dev/null; then
+      echo "[netperf] ❌ Rust/Go client process exited unexpectedly (pid=$cli_tunnel_pid state=${state:-gone})"
+      echo "[netperf] --- client log at unexpected exit ---"
+      tail -160 "$SRV_DIR/cli.log" 2>/dev/null | sed 's/^/[netperf]     /' || true
+    fi
+  ) &
+  CLI_WATCHDOG_PID=$!
 
   if ! wait_for_client_ip; then
     fail "client tunnel IP ($CLI_V4) never appeared"
