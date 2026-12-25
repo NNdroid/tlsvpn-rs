@@ -1936,6 +1936,11 @@ impl AsyncPort {
         if !Self::backend_has_capacity(b, 1) {
             return None;
         }
+        let q_len = b
+            .owned_batches
+            .as_deref()
+            .map(|queue| queue.len_hint())
+            .unwrap_or_else(|| b.ch.len());
         let rtt = b.rtt_cache.load(Ordering::Relaxed);
         let mut penalty = if q_len > 10 {
             (q_len as u64 - 10) * 1000
