@@ -1062,19 +1062,29 @@ impl AdaptivePortState {
         cap.saturating_sub(b.scheduler_queue_len()) > min_queue_slots.saturating_add(1)
     }
 
-    /// 所有后端均不可用（stalled/满队列/RTT 超限）时的兜底选路。优先选一条未
-    /// stalled 的后端，避免回退到死路径；全部 stalled 时才取 preferred/首条兜底
-    /// （对齐 Go client.go pickAdaptiveBackend 的兜底逻辑）。
-    fn fallback_idx<B: AdaptiveBackend>(backends: &[Arc<B>], preferred: Option<usize>) -> usize {
+    /// Fallback still respects the requested batch headroom when any path has it.
+    /// If every path is stalled, prefer a non-full backend before the historical
+    /// last-resort preferred/first path.
+    fn fallback_idx<B: AdaptiveBackend>(
+        backends: &[Arc<B>],
+        preferred: Option<usize>,
+        min_queue_slots: usize,
+    ) -> usize {
+        let has_room = |b: &B| {
+            b.scheduler_queue_capacity().saturating_sub(b.scheduler_queue_len())
+                > min_queue_slots.saturating_add(1)
+        };
         if let Some(p) = preferred.filter(|i| *i < backends.len()) {
-            if !backends[p].scheduler_state().is_stalled() {
+            if !backends[p].scheduler_state().is_stalled() && has_room(backends[p].as_ref()) {
                 return p;
             }
         }
-        if let Some(i) = backends
-            .iter()
-            .position(|b| !b.scheduler_state().is_stalled())
-        {
+        if let Some(i) = backends.iter().position(|b| {
+            !b.scheduler_state().is_stalled() && has_room(b.as_ref())
+        }) {
+            return i;
+        }
+        if let Some(i) = backends.iter().position(|b| has_room(b.as_ref())) {
             return i;
         }
         preferred.filter(|i| *i < backends.len()).unwrap_or(0)
@@ -1114,7 +1124,7 @@ impl AdaptivePortState {
         if backends.len() == 1 {
             let b = &backends[0];
             if !Self::healthy(b.as_ref(), min_queue_slots) {
-                let chosen = Self::fallback_idx(backends, preferred);
+                let chosen = Self::fallback_idx(backends, preferred, min_queue_slots);
                 Self::commit_single(backends, chosen);
                 self.active_paths.store(1, Ordering::Relaxed);
                 return Some(chosen);
@@ -1141,7 +1151,7 @@ impl AdaptivePortState {
         let (obs, min_rtt, max_rtt, reference_rate, healthy) =
             Self::scan_envelope(backends, min_queue_slots);
         if healthy == 0 {
-            let chosen = Self::fallback_idx(backends, preferred);
+            let chosen = Self::fallback_idx(backends, preferred, min_queue_slots);
             Self::commit_single(backends, chosen);
             self.active_paths.store(1, Ordering::Relaxed);
             return Some(chosen);
@@ -1164,7 +1174,7 @@ impl AdaptivePortState {
         if cands.is_empty() {
             // 全部后端被并发排除（唯一健康者在扫描间隙被 markStalled）：补齐成员
             // 维护，否则 active 集残留旧值、activePaths 计数失真。
-            let chosen = Self::fallback_idx(backends, preferred);
+            let chosen = Self::fallback_idx(backends, preferred, min_queue_slots);
             Self::commit_single(backends, chosen);
             self.active_paths.store(1, Ordering::Relaxed);
             return Some(chosen);

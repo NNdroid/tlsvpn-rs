@@ -1957,7 +1957,9 @@ impl AsyncPort {
     ) -> Option<usize> {
         let current = self.preferred.load(Ordering::Relaxed);
         let preferred = (current < backends.len()).then_some(current);
-        let picked = self.adaptive.pick_with_min_queue_slots(backends, preferred, incoming_bytes, 1);
+        let picked = self
+            .adaptive
+            .pick_with_min_queue_slots(backends, preferred, incoming_bytes, 1);
         if let Some(idx) = picked {
             self.preferred.store(idx, Ordering::Relaxed);
         }
@@ -2235,7 +2237,12 @@ impl AsyncPort {
         }
         let current = self.preferred.load(Ordering::Relaxed);
         let preferred = (current < backends.len()).then_some(current);
-        let picked = self.adaptive.pick_with_min_queue_slots(&backends, preferred, batch_bytes, batch.len());
+        let picked = self.adaptive.pick_with_min_queue_slots(
+            &backends,
+            preferred,
+            batch_bytes,
+            batch.len(),
+        );
         if let Some(idx) = picked {
             self.preferred.store(idx, Ordering::Relaxed);
         }
