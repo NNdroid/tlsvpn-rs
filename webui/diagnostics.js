@@ -23,7 +23,7 @@
   const colors=['#6554ff','#08a579','#cf8200','#2589c7','#dc5478','#9868b8','#6e9835','#bd6940'];
   // 各连接单向时延：去程/回程各用一族颜色（冷/暖）以便一眼分清方向，
   // 族内仍按连接索引错开，保证同方向多条连接彼此可辨。
-  const fwdColors=['#4da3ff','#2ec4b6','#8b7bff','#39a8d8','#6b9bff','#00b3a4','#a78bfa','#2f7fd4'];
+  const fwdColors=['#5e72e4','#2dce89','#11cdef','#fb6340','#3b82f6','#20c997','#8965e0','#f5365c'];
   const retColors=['#ff9f45','#f25c5c','#e0a800','#ff7ab8','#d94f9e','#ff8a5c','#c25e3a','#b8860b'];
   const section=document.createElement('section');section.className='card diagnostic-section';section.id='diagnostic-section';
   section.innerHTML='<div class="chart-head"><h2 class="card-title" id="diag-title"></h2><span id="diag-at" class="dim mono"></span><div class="seg" id="diag-range"><button data-v="2m" data-diag-range="2m"></button><button data-v="1h" data-diag-range="1h"></button><button data-v="24h" data-diag-range="24h"></button></div><label><span id="diag-client-label"></span> <select id="diag-client"></select></label><label><span id="diag-conn-label"></span> <select id="diag-conn"></select></label></div><p class="dim" id="diag-note"></p><p class="dim" id="diag-scope"></p><p class="dim" id="diag-aggregate"></p><p id="diag-limit" class="dim"></p><div class="diagnostic-grid"><div class="diagnostic-col" id="diag-col-0"></div><div class="diagnostic-col" id="diag-col-1"></div></div>';
