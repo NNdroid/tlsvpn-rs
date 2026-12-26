@@ -10,33 +10,55 @@ run_case() {
   local srv="${pair%-*}" cli="${pair#*-}" srv_bin="$RS_BIN" cli_bin="$RS_BIN"
   [[ "$srv" == go ]] && srv_bin="$GO_BIN"
   [[ "$cli" == go ]] && cli_bin="$GO_BIN"
-  local log="$out/$name-$pair.txt"
+  local log="$out/$name-$pair.txt" attempt_log
+  local allow_reject="${CANDIDATE_ALLOW_REJECT:-0}" scheduler_rejected=0
   # The utilization gate reads one cumulative stats snapshot; on a noisy
   # runner the adaptive scheduler can legitimately concentrate traffic on the
   # healthy paths for that sample. Treat a gate trip as an invalid sample and
   # redraw it (same contract as crypto_backend_ab.sh's rc=75 retries).
   local attempt rc
+  mkdir -p "$out/diagnostics"
   for ((attempt = 1; attempt <= 3; attempt++)); do
-    echo "DATAPLANE_CASE name=$name pair=$pair seconds=$seconds flags=$* attempt=$attempt" | tee "$log"
+    attempt_log="$out/.$name-$pair-attempt$attempt.tmp"
+    if (( attempt == 1 )); then
+      echo "DATAPLANE_CASE name=$name pair=$pair seconds=$seconds flags=$* attempt=$attempt" | tee "$log"
+    else
+      echo "DATAPLANE_CASE name=$name pair=$pair seconds=$seconds flags=$* attempt=$attempt" | tee -a "$log"
+    fi
     set +e
     env TLSVPN_RX_OWNED=0 TLSVPN_TX_BATCH=0 TLSVPN_RX_COMPACT=0 TLSVPN_SWITCH_BATCH=0 \
       TLSVPN_PORT_DISPATCH=0 \
       TLSVPN_TX_BATCH_SIZE=8 TLSVPN_RX_BATCH_SIZE=16 TLSVPN_RX_BYPASS=1 PERF_CONNS=1 \
       PERF_LATENCY=1 IPERF_SECONDS="$seconds" BIN_SRV="$srv_bin" BIN_CLI="$cli_bin" \
-      FLAVOR_SRV="$srv" FLAVOR_CLI="$cli" "$@" timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh 2>&1 | tee -a "$log"
+      PERF_DIAG_DIR="$out/diagnostics" PERF_DIAG_CAPTURE=1 PERF_CASE_NAME="$name-$pair-attempt$attempt" \
+      FLAVOR_SRV="$srv" FLAVOR_CLI="$cli" "$@" timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh 2>&1 | tee "$attempt_log" | tee -a "$log"
     rc=${PIPESTATUS[0]}
     set -e
-    if grep -Fq '[netperf] SKIP:' "$log"; then
+    if grep -Fq '[netperf] SKIP:' "$attempt_log"; then
+      rm -f "$attempt_log"
       echo 'DATAPLANE_CASE SKIP; no performance evidence' | tee "$out/SKIP.txt"
       exit 0
     fi
-    if grep -Fq 'adaptive scheduler utilization gate failed' "$log"; then
-      [[ $attempt -lt 3 ]] || break
-      echo "[candidates] invalid scheduler sample; retrying attempt=$attempt"
-      continue
+    if grep -Fq 'adaptive scheduler utilization gate failed' "$attempt_log"; then
+      rm -f "$attempt_log"
+      if [[ $attempt -lt 3 ]]; then
+        echo "[candidates] invalid scheduler sample; retrying attempt=$attempt" | tee -a "$log"
+        continue
+      fi
+      scheduler_rejected=1
+      break
     fi
+    rm -f "$attempt_log"
     break
   done
+  if (( scheduler_rejected )); then
+    if [[ "$allow_reject" == "1" ]]; then
+      echo "[candidates] REJECTED: scheduler utilization gate failed after 3 samples; experimental flag remains disabled" | tee -a "$log" "$out/REJECTED.txt"
+      return 0
+    fi
+    echo "[candidates] required candidate failed scheduler utilization gate after 3 samples" | tee -a "$log"
+    exit "$rc"
+  fi
   [[ $rc -eq 0 ]] || exit "$rc"
   grep -Fq VPN_METRICS "$log" || exit 1
   grep -Fq LOAD_LATENCY "$log" || exit 1
@@ -76,7 +98,15 @@ for enabled in 0 1 1 0; do
   run_case "c4-control-trial$trial" go-go 10 "PERF_CONNS=4"
   run_case "sw-batch-c4-trial$trial" rs-rs 10 "PERF_CONNS=4" "TLSVPN_SWITCH_BATCH=$enabled"
   run_case "tx-batch-c4-trial$trial" rs-rs 10 "PERF_CONNS=4" "TLSVPN_TX_BATCH=$enabled"
-  run_case "port-dispatch-c4-trial$trial" rs-rs 10 "PERF_CONNS=4" "TLSVPN_PORT_DISPATCH=$enabled"
+  if [[ "$enabled" == "1" ]]; then
+    # Port-dispatch is an opt-in experiment, not the production default.
+    # Keep its multipath utilization gate strict, but record a rejected
+    # candidate instead of failing unrelated correctness CI when it cannot
+    # sustain all selected paths. The disabled control remains mandatory.
+    CANDIDATE_ALLOW_REJECT=1 run_case "port-dispatch-c4-trial$trial" rs-rs 10 "PERF_CONNS=4" "TLSVPN_PORT_DISPATCH=$enabled"
+  else
+    run_case "port-dispatch-c4-trial$trial" rs-rs 10 "PERF_CONNS=4" "TLSVPN_PORT_DISPATCH=$enabled"
+  fi
 done
 
 # Compare rustls' outer TLS crypto provider without changing the production

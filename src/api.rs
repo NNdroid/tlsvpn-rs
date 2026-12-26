@@ -58,13 +58,9 @@ pub struct HandshakeReq {
     pub fec: bool,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub fec_group: i64,
-    // 跨路径 RTT 探针（0x03/0x04，去程/回程单向时延选路）。仅当两端都声明支持
-    // 时启用；旧端收不到 0x03/0x04 控制帧，不破坏兼容。对齐 Go frame.go。
+    // v7 跨路径配对测量探针（0x08/0x09，使用单调时钟）。仅在双方协商支持时启用。
     #[serde(default, skip_serializing_if = "is_false")]
     pub rtt_probe: bool,
-    // 双向时钟偏移探针（0x05/0x06，解出参考连接不对称度）。与 RTTProbe 独立协商。
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub clock_offset: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub encrypt: bool,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
@@ -148,9 +144,6 @@ pub struct HandshakeResp {
     // 服务端是否同意启用跨路径 RTT 探针（与客户端声明取交集）。
     #[serde(default, skip_serializing_if = "is_false")]
     pub rtt_probe: bool,
-    // 服务端是否同意启用双向时钟偏移探针（与客户端声明取交集）。
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub clock_offset: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub encrypt: bool,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
@@ -1953,13 +1946,13 @@ mod tests {
     }
 
     #[test]
-    // Deliberately reject v5 payloads; there is no rolling-upgrade fallback.
-    fn handshake_response_requires_protocol_v6_server_proof() {
-        // v5 response shape has no server_proof and is intentionally rejected.
-        let v5_wire = r#"{"protocol_version":5,"success":true,"message":"OK","client_id":"c","ipv4":"10.0.0.2/24","ipv6":"fd00::2/80"}"#;
+    // Deliberately reject v6 payloads; protocol v7 has no rolling-upgrade fallback.
+    fn handshake_response_requires_protocol_v7_server_proof() {
+        // v6 response shape has no server_proof and is intentionally rejected.
+        let v6_wire = r#"{"protocol_version":6,"success":true,"message":"OK","client_id":"c","ipv4":"10.0.0.2/24","ipv6":"fd00::2/80"}"#;
         assert!(
-            serde_json::from_str::<HandshakeResp>(v5_wire).is_err(),
-            "a response without the mandatory v6 server_proof must be rejected"
+            serde_json::from_str::<HandshakeResp>(v6_wire).is_err(),
+            "a response without the mandatory v7 server_proof must be rejected"
         );
 
         let v6 = HandshakeResp {

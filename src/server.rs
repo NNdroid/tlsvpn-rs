@@ -221,11 +221,9 @@ pub struct ClientSession {
     // 物理连接级计数；不能让后建立的一条失败连接覆盖此前成功连接的状态。
     pub brutal_applied_conns: AtomicU64,
     pub brutal_error: Mutex<String>,
-    // 跨路径探针调度器（每会话一组；握手协商 RTTProbe/ClockOffset 后 enable）。
-    // conn_registry 把"客户端声明下标"→Backend，与 Go server.go 的 session.conns
-    // + probeResolveConn/probeActiveConns 对齐（connIndex = req.BrutalConnIndex）。
+    // 跨路径 RTT 探针调度器（每会话一组）。
+    // conn_registry 将客户端声明的连接下标映射到对应 Backend。
     pub rtt_probe: Mutex<Option<Arc<crate::probe_scheduler::RttProbeScheduler>>>,
-    pub clock_offset: Mutex<Option<Arc<crate::probe_scheduler::ClockOffsetScheduler>>>,
     pub conn_registry: Mutex<std::collections::HashMap<usize, Arc<Backend>>>,
     pub probe_min_half_rtt_us: u64,
     // 0x07 active-paths 广播器只启动一次（会话首个连接创建时），后续连接复用
@@ -1715,8 +1713,13 @@ fn worker_loop(
                 .and_then(|b| b.notify.as_ref())
                 .map(|n| n.pending())
                 .unwrap_or(false);
+            let probe_pending = sess
+                .probe_rx
+                .as_ref()
+                .map(|rx| !rx.is_empty())
+                .unwrap_or(false);
             let mut close = false;
-            if wake_pending || sess.tx_leftover || sess.tls.wants_write()
+            if wake_pending || probe_pending || sess.tx_leftover || sess.tls.wants_write()
                 || sess.write_stalled.is_some()
             {
                 flush_outbound(sess, &mut close);
@@ -1990,20 +1993,12 @@ fn process_plain_frames(
                         }
                     }
 
-                    // 跨路径 RTT/时钟偏移探针（seq==0, kind 0x03-0x06）前置拦截，
-                    // 与 Go 读循环一致：探针在 FEC 门控之前被拦截，即使无 FEC 会话
-                    // 也可用。协商后投递给会话调度器（非阻塞 on_frame），否则丢弃
-                    // （防御性，绝不因探针断连）。
-                    if seq == 0 && crate::clock_offset::is_probe_payload(&data) {
+                    // v7 配对测量探针在 FEC 门控之前分流；旧 v6 RTT/clock
+                    // kinds 不匹配此识别器，必须进入严格控制解析并拒绝。
+                    if seq == 0 && crate::measurement_probe::is_measurement_probe_frame(&data) {
                         if let Some(c_sess) = &sess.client_session {
-                            if crate::rtt_probe::is_rtt_probe_frame(&data) {
-                                if let Some(r) = c_sess.rtt_probe.lock().as_ref() {
-                                    r.on_frame(&data, sess.conn_index);
-                                }
-                            } else if crate::clock_offset::is_clock_offset_frame(&data) {
-                                if let Some(c) = c_sess.clock_offset.lock().as_ref() {
-                                    c.on_frame(&data, sess.conn_index);
-                                }
+                            if let Some(r) = c_sess.rtt_probe.lock().as_ref() {
+                                r.on_frame(&data, sess.conn_index);
                             }
                         }
                         release_frame_vec(data);
@@ -2258,6 +2253,28 @@ fn flush_outbound(sess: &mut MioSession, close: &mut bool) {
     let mut written_batch = TxFrameTotals::default();
     let mut last_frame_start = None;
     sess.send_buf.clear();
+    let mut probe_patch_offsets = [(0usize, 0u8); 33];
+    let mut probe_patch_count = 0usize;
+    // 控制帧优先：先排空有界探针队列，再拉取数据批次，避免持续数据流推迟 RTT/时钟探针。
+    // 队列容量固定为 33；本轮最多处理当前已排队的控制帧，随后进入数据批次。
+        // 排空跨路径探针帧（RTT/时钟偏移，seq==0 控制帧）：与数据帧同批写出，探针在
+    // Write 前 patch send_ts（固定偏移）。对齐 Go writeProbe。
+    if let Some(probe_rx) = &sess.probe_rx {
+        for _ in 0..33 {
+            let Ok(payload) = probe_rx.try_recv() else { break; };
+            let start = sess.send_buf.len();
+            append_padded_frame_with_limit(
+                &mut sess.send_buf,
+                0,
+                &payload,
+                None,
+                sess.pad_record_limit,
+            );
+            let kind = payload.first().copied().unwrap_or(0);
+            probe_patch_offsets[probe_patch_count] = (start, kind);
+            probe_patch_count += 1;
+        }
+    }
     // 命中批量上限时队列里可能还有帧：置 tx_leftover，供无新唤醒时的
     // 定时扫描补一轮 drain；drain 到队列为空则自动清除。
     let mut hit_drain_limit = false;
@@ -2293,30 +2310,7 @@ fn flush_outbound(sess: &mut MioSession, close: &mut bool) {
         pulled = pulled.saturating_add(batch_frames);
     }
     sess.tx_leftover = hit_drain_limit;
-    // 排空跨路径探针帧（RTT/时钟偏移，seq==0 控制帧）：与数据帧同批写出，探针在
-    // Write 前 patch send_ts（固定偏移）。对齐 Go writeProbe。
-    if let Some(probe_rx) = &sess.probe_rx {
-        while let Ok(payload) = probe_rx.try_recv() {
-            let start = sess.send_buf.len();
-            append_padded_frame_with_limit(
-                &mut sess.send_buf,
-                0,
-                &payload,
-                None,
-                sess.pad_record_limit,
-            );
-            let kind = payload.first().copied().unwrap_or(0);
-            let now_ns = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0);
-            if kind == crate::protocol::CONTROL_KIND_RTT_PROBE {
-                crate::rtt_probe::patch_rtt_probe_send_ts_at(&mut sess.send_buf, start, now_ns);
-            } else if kind == crate::protocol::CONTROL_KIND_CLOCK_PROBE {
-                crate::clock_offset::patch_clock_offset_send_ts_at(&mut sess.send_buf, start, now_ns);
-            }
-        }
-    }
+    
     let pad_bytes_batch = if pulled != 0 {
         pad_stream_batch_tail(&mut sess.send_buf, last_frame_start, sess.pad_record_limit)
     } else {
@@ -2330,6 +2324,14 @@ fn flush_outbound(sess: &mut MioSession, close: &mut bool) {
         // 见 SchedulerBackendState::note_capacity_sample）。加密写与 drain_tls
         // 的 write_tls 冲刷逐段累计入 note_write 窗口；WouldBlock 立即返回耗时
         // ≈0，无害。
+        // Patch timestamps only after data batching/padding, immediately before TLS enqueue.
+        for &(start, kind) in &probe_patch_offsets[..probe_patch_count] {
+            if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_PROBE {
+                crate::measurement_probe::patch_measurement_send_ts_at(&mut sess.send_buf, start, crate::rtt_probe::monotonic_ns());
+            } else if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_REPLY {
+                crate::measurement_probe::patch_measurement_reply_ts_at(&mut sess.send_buf, start, crate::rtt_probe::monotonic_ns());
+            }
+        }
         let w_start = Instant::now();
         if let Err(e) = sess.tls.writer().write_all(&sess.send_buf) {
             debug!("closing session: tls plaintext writer failed: {}", e);
@@ -2616,7 +2618,14 @@ fn start_server_peer_active_broadcaster(c_sess: Arc<ClientSession>) {
                     guard.as_ref().cloned()
                 };
                 if let Some(tx) = tx {
-                    let _ = tx.try_send(crate::protocol::append_active_paths_frame(bitmap));
+                    if tx
+                        .try_send(crate::protocol::append_active_paths_frame(bitmap))
+                        .is_ok()
+                    {
+                        if let Some(n) = &b.notify {
+                            n.wake();
+                        }
+                    }
                 }
             }
         });
@@ -3054,7 +3063,6 @@ fn handle_handshake(
                 brutal_applied_conns: AtomicU64::new(0),
                 brutal_error: Mutex::new(String::new()),
                 rtt_probe: Mutex::new(None),
-                clock_offset: Mutex::new(None),
                 conn_registry: Mutex::new(std::collections::HashMap::new()),
                 probe_min_half_rtt_us: core.probe_min_half_rtt_us,
                 peer_active_bcast: std::sync::OnceLock::new(),
@@ -3147,51 +3155,11 @@ fn handle_handshake(
             );
             *c_sess.rtt_probe.lock() = Some(rtt);
         }
-        if c_sess.clock_offset.lock().is_none() {
-            let s = c_sess.clone();
-            let clock = crate::probe_scheduler::ClockOffsetScheduler::new(
-                Box::new({
-                    let s2 = s.clone();
-                    move |i: usize| {
-                        s2.conn_registry.lock().get(&i).map(|b| {
-                            b.clone() as Arc<dyn crate::probe_scheduler::ProbeTarget>
-                        })
-                    }
-                }),
-                Box::new({
-                    let s2 = s.clone();
-                    move || {
-                        let mut v: Vec<usize> =
-                            s2.conn_registry.lock().keys().copied().collect();
-                        v.sort_unstable();
-                        v
-                    }
-                }),
-            );
-            *c_sess.clock_offset.lock() = Some(clock);
-        }
-        // 注入会话级双向时钟偏移 θ 读取器到会话端口（快照暴露；对齐 Go
-        // server.go SetClockOffsetTheta）。θ 由探针调度器发布，快照路径发布到后端原子。
-        c_sess.port.set_clock_offset_theta({
-            let s = c_sess.clone();
-            move || {
-                s.clock_offset
-                    .lock()
-                    .as_ref()
-                    .map(|c| c.theta_ns())
-                    .unwrap_or((0, 0, false))
-            }
-        });
+        // v7 不创建旧四时间戳时钟偏移估计器；会话字段保持 None。
         if req.rtt_probe {
             if let Some(r) = c_sess.rtt_probe.lock().as_ref() {
                 r.enable();
                 r.kick();
-            }
-        }
-        if req.clock_offset {
-            if let Some(c) = c_sess.clock_offset.lock().as_ref() {
-                c.enable();
-                c.kick();
             }
         }
     }
@@ -3256,10 +3224,8 @@ fn handle_handshake(
         brutal_total_rx: server_tx_rate,
         fec: req.fec,
         fec_group: c_sess.fec_enc_k,
-        // Phase 2 接入跨路径探针调度器后改为 req.rtt_probe && 本端支持；
-        // 当前不声明，行为不变。
-        rtt_probe: false,
-        clock_offset: false,
+        // v7 配对方向性测量帧：仅在客户端请求且本端调度器已建立时启用。
+        rtt_probe: req.rtt_probe,
         encrypt: core.encrypt,
         enc_algo: response_enc_algo,
         enc_salt: response_enc_salt,
@@ -3346,9 +3312,6 @@ fn on_conn_closed(
             .retain(|_, b| !Arc::ptr_eq(b, &backend));
         if let Some(r) = c_sess.rtt_probe.lock().as_ref() {
             r.kick();
-        }
-        if let Some(c) = c_sess.clock_offset.lock().as_ref() {
-            c.kick();
         }
         if brutal_applied {
             let _ = c_sess.brutal_applied_conns.try_update(

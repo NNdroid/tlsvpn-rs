@@ -41,12 +41,8 @@
   diagCols.forEach(function(list,c){
     const col=document.getElementById('diag-col-'+c);
     list.forEach(function(card){
-      // 单向时延卡片是 title=29（text(29)='各连接单向时延'）：θ/U 时钟偏移徽标
-      // 说明 fwd/ret 拆分的置信度，属于单向时延卡片。此前写成 title===9 把徽标
-      // 挂到了"连接与异常"卡片头上，单向时延卡片反而没有。
-      const badge=card.title===29?'<span id="diag-clk" class="dim" style="font-weight:400;font-size:11px;margin-left:8px"></span>':'';
       const art=document.createElement('article');art.className='diagnostic-card';
-      art.innerHTML='<h3 data-diag-title="'+card.title+'">'+badge+'</h3><div id="diag-body-'+card.i+'"></div>';
+      art.innerHTML='<h3 data-diag-title="'+card.title+'"></h3><div id="diag-body-'+card.i+'"></div>';
       col.append(art);
     });
   });
@@ -119,25 +115,6 @@
     panel(0,'throughput',[...connectionSeries('up',10),...connectionSeries('down',11,true)],'bytes');
     panel(1,'rtt',connectionSeries('rtt',5),'ms');
     panel(6,'oneway',[...connectionSeries('fwd',30,false,fwdColors),...connectionSeries('ret',31,true,retColors)],'ms');
-    // 时钟偏移观测徽标 + θ/U 数值：θ 可信时显示"偏移观测（θ ± U）"，否则显示
-    // "时钟偏移未收敛"。θ 是两端时钟偏移的纯观测值，不参与单向时延分解（相对
-    // 时延不依赖两端时钟同步）；fwd/ret 为相对值，精度受 θ 的不确定度约束。
-    const clk=document.getElementById('diag-clk');
-    if(clk){
-      let pt=null;const ptsAll=history?.points||[];
-      // clk_sync 在聚合点（1h/24h）上是被平均的分数（如 0.83），严格 ===1 只匹配
-      // 原始点；>0 表示该桶内有过收敛观测，徽标才不会在长范围视图下永远消失。
-      for(let i=ptsAll.length-1;i>=0;i--){const p=ptsAll[i];if((p.conns||[]).some(c=>(c.metrics?.clk_sync??0)>0)){pt=p;break;}}
-      const conn=pt?.conns?.find(c=>c.metrics?.clk_off!=null);
-      if(conn){
-        const off=conn.metrics.clk_off,unc=conn.metrics.clk_unc||0;
-        clk.textContent=text(34)+' '+(off>=0?'+':'')+Number(off.toFixed(2))+' ms · U='+Number(unc.toFixed(2))+' ms';
-        clk.style.color='var(--ok, #08a579)';
-      }else{
-        clk.textContent=text(32);
-        clk.style.color='var(--sub)';
-      }
-    }
     panel(2,'assigned',connectionSeries('assigned',12),'bytes');panel(2,'queue',connectionSeries('queue',13),'queue');
     panel(3,'fec-pct',[metric('fec_pct',14)],'pct');panel(3,'fec-recovery',[metric('recovered',15),metric('lost',16)],'rate');panel(3,'fec-parity',[metric('fec_parity',17)],'bytes');
     panel(4,'pad-rate',[metric('pad',18)],'bytes');panel(4,'pad-pct',[metric('pad_pct',19)],'pct');

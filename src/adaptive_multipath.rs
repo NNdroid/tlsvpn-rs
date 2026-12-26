@@ -101,7 +101,12 @@ fn decayed_min_update(cur: u64, elapsed_ns: i64, sample: u64, decay_per_sec_ns: 
     }
     let mut cur = cur;
     if elapsed_ns > 0 {
-        cur = cur.saturating_add((elapsed_ns as u64) / 1_000_000_000 * decay_per_sec_ns);
+        // Preserve sub-second fractions. Sampling runs every 200ms, so dividing
+        // elapsed by 1s before multiplying would truncate every normal sample to 0.
+        let increment = (elapsed_ns as u128)
+            .saturating_mul(decay_per_sec_ns as u128)
+            / 1_000_000_000u128;
+        cur = cur.saturating_add(increment.min(u64::MAX as u128) as u64);
     }
     if sample < cur {
         cur = sample;
@@ -167,14 +172,38 @@ pub struct SchedulerBackendState {
     // 选路层用 fwd_rank_us/ret_rank_us（有符号原始相对量），二者绝不混用。
     pub fwd_one_way_us: AtomicU64,
     pub ret_one_way_us: AtomicU64,
+    // Protocol-v7 signed delay variation (ns), separated by measurement leg.
+    pub tx_delay_variation_ns: AtomicI64,
+    pub tx_delay_variation_ewma_ns: AtomicI64,
+    pub tx_delay_variation_samples: AtomicU64,
+    pub rx_probe_delay_variation_ns: AtomicI64,
+    pub rx_probe_delay_variation_ewma_ns: AtomicI64,
+    pub rx_probe_delay_variation_samples: AtomicU64,
+    pub rx_reply_delay_variation_ns: AtomicI64,
+    pub rx_reply_delay_variation_ewma_ns: AtomicI64,
+    pub rx_reply_delay_variation_samples: AtomicU64,
+    // Session-global sequence counters are copied into each connection snapshot;
+    // loss must not be estimated independently per physical path.
+    pub peer_probe_loss_ppm: AtomicU64,
+    pub peer_probe_received: AtomicU64,
+    pub peer_probe_lost: AtomicU64,
+    pub peer_probe_duplicates: AtomicU64,
+    pub peer_probe_reordered: AtomicU64,
+    pub peer_probe_late: AtomicU64,
+    pub peer_probe_pending: AtomicU64,
+    pub reply_probe_loss_ppm: AtomicU64,
+    pub reply_probe_received: AtomicU64,
+    pub reply_probe_lost: AtomicU64,
+    pub reply_probe_duplicates: AtomicU64,
+    pub reply_probe_reordered: AtomicU64,
+    pub reply_probe_late: AtomicU64,
+    pub reply_probe_pending: AtomicU64,
+    // Local bounded probe-channel admission failures, separated by direction.
+    // These are not network loss: they identify probes dropped before TLS enqueue.
+    pub probe_request_enqueue_rejects: AtomicU64,
+    pub probe_reply_enqueue_rejects: AtomicU64,
     // 最近一次探针重算的 Unix 毫秒时刻（对齐 Go probeUpdatedAt；0=未收敛）。
     pub probe_updated_at: AtomicU64,
-    // 双向时钟偏移 θ（ns，客户端视角相对服务端）+ 不确定度 U（µs）+ 是否可信。
-    // 由 AsyncPort 的 set_clock_offset_theta 在快照前发布（对齐 Go
-    // schedulerConnJSON.clock_offset_*）；0/0/false=未收敛。
-    pub clock_offset_ns: AtomicI64,
-    pub clock_offset_unc_us: AtomicU64,
-    pub clock_offset_converged: AtomicBool,
     // oneWayMode：0=roundtrip 兼容（等价 rtt/2）、1=fwd（本端 egress）、2=ret。
     // 对齐 Go client.go 的 oneWayMode* 常量；egress 方向两端均为 fwd。
     pub one_way_mode: AtomicI32,
@@ -246,10 +275,32 @@ impl Default for SchedulerBackendState {
             ret_rank_us: AtomicU64::new(0),
             fwd_one_way_us: AtomicU64::new(0),
             ret_one_way_us: AtomicU64::new(0),
+            tx_delay_variation_ns: AtomicI64::new(0),
+            tx_delay_variation_ewma_ns: AtomicI64::new(0),
+            tx_delay_variation_samples: AtomicU64::new(0),
+            rx_probe_delay_variation_ns: AtomicI64::new(0),
+            rx_probe_delay_variation_ewma_ns: AtomicI64::new(0),
+            rx_probe_delay_variation_samples: AtomicU64::new(0),
+            rx_reply_delay_variation_ns: AtomicI64::new(0),
+            rx_reply_delay_variation_ewma_ns: AtomicI64::new(0),
+            rx_reply_delay_variation_samples: AtomicU64::new(0),
+            peer_probe_loss_ppm: AtomicU64::new(0),
+            peer_probe_received: AtomicU64::new(0),
+            peer_probe_lost: AtomicU64::new(0),
+            peer_probe_duplicates: AtomicU64::new(0),
+            peer_probe_reordered: AtomicU64::new(0),
+            peer_probe_late: AtomicU64::new(0),
+            peer_probe_pending: AtomicU64::new(0),
+            reply_probe_loss_ppm: AtomicU64::new(0),
+            reply_probe_received: AtomicU64::new(0),
+            reply_probe_lost: AtomicU64::new(0),
+            reply_probe_duplicates: AtomicU64::new(0),
+            reply_probe_reordered: AtomicU64::new(0),
+            reply_probe_late: AtomicU64::new(0),
+            reply_probe_pending: AtomicU64::new(0),
+            probe_request_enqueue_rejects: AtomicU64::new(0),
+            probe_reply_enqueue_rejects: AtomicU64::new(0),
             probe_updated_at: AtomicU64::new(0),
-            clock_offset_ns: AtomicI64::new(0),
-            clock_offset_unc_us: AtomicU64::new(0),
-            clock_offset_converged: AtomicBool::new(false),
             one_way_mode: AtomicI32::new(crate::routing_policy::ONE_WAY_MODE_FWD),
             ret_congest_us: AtomicI64::new(0),
             retrans_delta: AtomicU32::new(0),
@@ -499,15 +550,39 @@ impl SchedulerBackendState {
             stalled: self.is_stalled(),
             fwd_oneway_us: self.fwd_one_way_us.load(Ordering::Relaxed),
             ret_oneway_us: self.ret_one_way_us.load(Ordering::Relaxed),
+            tx_delay_variation_ns: self.tx_delay_variation_ns.load(Ordering::Relaxed),
+            tx_delay_variation_ewma_ns: self.tx_delay_variation_ewma_ns.load(Ordering::Relaxed),
+            tx_delay_variation_samples: self.tx_delay_variation_samples.load(Ordering::Relaxed),
+            rx_probe_delay_variation_ns: self.rx_probe_delay_variation_ns.load(Ordering::Relaxed),
+            rx_probe_delay_variation_ewma_ns: self.rx_probe_delay_variation_ewma_ns.load(Ordering::Relaxed),
+            rx_probe_delay_variation_samples: self.rx_probe_delay_variation_samples.load(Ordering::Relaxed),
+            rx_reply_delay_variation_ns: self.rx_reply_delay_variation_ns.load(Ordering::Relaxed),
+            rx_reply_delay_variation_ewma_ns: self.rx_reply_delay_variation_ewma_ns.load(Ordering::Relaxed),
+            rx_reply_delay_variation_samples: self.rx_reply_delay_variation_samples.load(Ordering::Relaxed),
+            peer_probe_loss_ppm: self.peer_probe_loss_ppm.load(Ordering::Relaxed),
+            peer_probe_received: self.peer_probe_received.load(Ordering::Relaxed),
+            peer_probe_lost: self.peer_probe_lost.load(Ordering::Relaxed),
+            peer_probe_duplicates: self.peer_probe_duplicates.load(Ordering::Relaxed),
+            peer_probe_reordered: self.peer_probe_reordered.load(Ordering::Relaxed),
+            peer_probe_late: self.peer_probe_late.load(Ordering::Relaxed),
+            peer_probe_pending: self.peer_probe_pending.load(Ordering::Relaxed),
+            reply_probe_loss_ppm: self.reply_probe_loss_ppm.load(Ordering::Relaxed),
+            reply_probe_received: self.reply_probe_received.load(Ordering::Relaxed),
+            reply_probe_lost: self.reply_probe_lost.load(Ordering::Relaxed),
+            reply_probe_duplicates: self.reply_probe_duplicates.load(Ordering::Relaxed),
+            reply_probe_reordered: self.reply_probe_reordered.load(Ordering::Relaxed),
+            reply_probe_late: self.reply_probe_late.load(Ordering::Relaxed),
+            reply_probe_pending: self.reply_probe_pending.load(Ordering::Relaxed),
+            probe_request_enqueue_rejects: self.probe_request_enqueue_rejects.load(Ordering::Relaxed),
+            probe_reply_enqueue_rejects: self.probe_reply_enqueue_rejects.load(Ordering::Relaxed),
             min_rtt_us: if unknown { 0 } else { min_rtt as u64 },
             eff_rtt_us: self.eff_rtt_us.load(Ordering::Relaxed) as u64,
             probe_timeout_streak: self.probe_timeout_streak.load(Ordering::Relaxed),
             retrans_delta: self.retrans_delta.load(Ordering::Relaxed),
             ret_congest_us: self.ret_congest_us.load(Ordering::Relaxed),
             probe_at_ms: self.probe_updated_at.load(Ordering::Relaxed),
-            clock_offset_ns: self.clock_offset_ns.load(Ordering::Relaxed),
-            clock_offset_unc_us: self.clock_offset_unc_us.load(Ordering::Relaxed),
-            clock_offset_converged: self.clock_offset_converged.load(Ordering::Relaxed),
+            absolute_one_way_delay_available: false,
+            clock_calibration_state: "unavailable".to_string(),
         }
     }
 
@@ -543,6 +618,56 @@ pub struct SchedulerSnapshot {
     pub fwd_oneway_us: u64,
     #[serde(skip_serializing_if = "is_zero")]
     pub ret_oneway_us: u64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub tx_delay_variation_ns: i64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub tx_delay_variation_ewma_ns: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub tx_delay_variation_samples: u64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub rx_probe_delay_variation_ns: i64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub rx_probe_delay_variation_ewma_ns: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rx_probe_delay_variation_samples: u64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub rx_reply_delay_variation_ns: i64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub rx_reply_delay_variation_ewma_ns: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rx_reply_delay_variation_samples: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub peer_probe_loss_ppm: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub peer_probe_received: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub peer_probe_lost: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub peer_probe_duplicates: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub peer_probe_reordered: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub peer_probe_late: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub peer_probe_pending: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub reply_probe_loss_ppm: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub reply_probe_received: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub reply_probe_lost: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub reply_probe_duplicates: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub reply_probe_reordered: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub reply_probe_late: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub reply_probe_pending: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub probe_request_enqueue_rejects: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub probe_reply_enqueue_rejects: u64,
     #[serde(skip_serializing_if = "is_zero")]
     pub min_rtt_us: u64,
     /// 有效内核 RTT（decayed-min 地板）；0=未建立（回退 min_rtt/SRTT）。与
@@ -560,12 +685,8 @@ pub struct SchedulerSnapshot {
     pub ret_congest_us: i64,
     #[serde(skip_serializing_if = "is_zero")]
     pub probe_at_ms: u64,
-    #[serde(skip_serializing_if = "is_zero_i64")]
-    pub clock_offset_ns: i64,
-    #[serde(skip_serializing_if = "is_zero")]
-    pub clock_offset_unc_us: u64,
-    #[serde(skip_serializing_if = "is_false")]
-    pub clock_offset_converged: bool,
+    pub absolute_one_way_delay_available: bool,
+    pub clock_calibration_state: String,
 }
 
 fn is_zero(v: &u64) -> bool {
@@ -930,43 +1051,70 @@ impl AdaptivePortState {
     }
 
     #[inline]
-    fn healthy<B: AdaptiveBackend>(b: &B) -> bool {
-        // stalled 后端已被判定为不健康（读写失败/连续 RTT 采样失败），立即跳过，
-        // 不再把数据送进死路径（对齐 Go adaptive_multipath.go isStalled）。
+    fn healthy<B: AdaptiveBackend>(b: &B, min_queue_slots: usize) -> bool {
+        // Preserve two queue slots and require room for the complete batch.
+        // A path with one free slot cannot safely be marked active for an 8-frame
+        // batch: partial enqueue would route the tail through another backend.
         if b.scheduler_state().is_stalled() {
             return false;
         }
         let cap = b.scheduler_queue_capacity();
-        cap > 2 && b.scheduler_queue_len() < cap.saturating_sub(2)
+        cap.saturating_sub(b.scheduler_queue_len()) > min_queue_slots.saturating_add(1)
     }
 
-    /// 所有后端均不可用（stalled/满队列/RTT 超限）时的兜底选路。优先选一条未
-    /// stalled 的后端，避免回退到死路径；全部 stalled 时才取 preferred/首条兜底
-    /// （对齐 Go client.go pickAdaptiveBackend 的兜底逻辑）。
-    fn fallback_idx<B: AdaptiveBackend>(backends: &[Arc<B>], preferred: Option<usize>) -> usize {
+    /// Fallback still respects the requested batch headroom when any path has it.
+    /// If every path is stalled, prefer a non-full backend before the historical
+    /// last-resort preferred/first path.
+    fn fallback_idx<B: AdaptiveBackend>(
+        backends: &[Arc<B>],
+        preferred: Option<usize>,
+        min_queue_slots: usize,
+    ) -> usize {
+        let has_room = |b: &B| {
+            b.scheduler_queue_capacity().saturating_sub(b.scheduler_queue_len())
+                > min_queue_slots.saturating_add(1)
+        };
         if let Some(p) = preferred.filter(|i| *i < backends.len()) {
-            if !backends[p].scheduler_state().is_stalled() {
+            if !backends[p].scheduler_state().is_stalled() && has_room(backends[p].as_ref()) {
                 return p;
             }
         }
-        if let Some(i) = backends
-            .iter()
-            .position(|b| !b.scheduler_state().is_stalled())
-        {
+        if let Some(i) = backends.iter().position(|b| {
+            !b.scheduler_state().is_stalled() && has_room(b.as_ref())
+        }) {
+            return i;
+        }
+        if let Some(p) = preferred.filter(|i| *i < backends.len()) {
+            if has_room(backends[p].as_ref()) {
+                return p;
+            }
+        }
+        if let Some(i) = backends.iter().position(|b| has_room(b.as_ref())) {
             return i;
         }
         preferred.filter(|i| *i < backends.len()).unwrap_or(0)
     }
 
-    /// Rust dispatches one VPNFrame at a time, so incoming_bytes is the frame
-    /// payload charge rather than Go's 12 KiB batch charge. All other policy is
-    /// intentionally identical to the validated Go scheduler.
+    /// Single-frame selection keeps the historical one-slot admission contract.
     pub fn pick<B: AdaptiveBackend>(
         &self,
         backends: &[Arc<B>],
         preferred: Option<usize>,
         incoming_bytes: u64,
     ) -> Option<usize> {
+        self.pick_with_min_queue_slots(backends, preferred, incoming_bytes, 1)
+    }
+
+    /// Select only paths that can accept the complete upcoming batch while
+    /// preserving the two reserved queue slots.
+    pub fn pick_with_min_queue_slots<B: AdaptiveBackend>(
+        &self,
+        backends: &[Arc<B>],
+        preferred: Option<usize>,
+        incoming_bytes: u64,
+        min_queue_slots: usize,
+    ) -> Option<usize> {
+        let min_queue_slots = min_queue_slots.max(1);
         if backends.is_empty() {
             self.active_paths.store(0, Ordering::Relaxed);
             return None;
@@ -980,8 +1128,8 @@ impl AdaptivePortState {
         // 单后端快路径：跳过三遍全量扫描/ETA/排名（对齐 Go len==1 分支）。
         if backends.len() == 1 {
             let b = &backends[0];
-            if !Self::healthy(b.as_ref()) {
-                let chosen = Self::fallback_idx(backends, preferred);
+            if !Self::healthy(b.as_ref(), min_queue_slots) {
+                let chosen = Self::fallback_idx(backends, preferred, min_queue_slots);
                 Self::commit_single(backends, chosen);
                 self.active_paths.store(1, Ordering::Relaxed);
                 return Some(chosen);
@@ -1005,9 +1153,10 @@ impl AdaptivePortState {
         // 在 cwnd/(F+B)——门与 fwd 系排名键升级往返维度。交互区间保持纯 fwd：
         // 小批量交付时延仍由去程决定，慢回程不损交互时延。
         let rtt_mode = demand_rate >= ACTIVE2_RATE_BYTES_PER_SEC;
-        let (obs, min_rtt, max_rtt, reference_rate, healthy) = Self::scan_envelope(backends);
+        let (obs, min_rtt, max_rtt, reference_rate, healthy) =
+            Self::scan_envelope(backends, min_queue_slots);
         if healthy == 0 {
-            let chosen = Self::fallback_idx(backends, preferred);
+            let chosen = Self::fallback_idx(backends, preferred, min_queue_slots);
             Self::commit_single(backends, chosen);
             self.active_paths.store(1, Ordering::Relaxed);
             return Some(chosen);
@@ -1025,11 +1174,12 @@ impl AdaptivePortState {
             max_rtt,
             reference_rate,
             gate,
+            min_queue_slots,
         );
         if cands.is_empty() {
             // 全部后端被并发排除（唯一健康者在扫描间隙被 markStalled）：补齐成员
             // 维护，否则 active 集残留旧值、activePaths 计数失真。
-            let chosen = Self::fallback_idx(backends, preferred);
+            let chosen = Self::fallback_idx(backends, preferred, min_queue_slots);
             Self::commit_single(backends, chosen);
             self.active_paths.store(1, Ordering::Relaxed);
             return Some(chosen);
@@ -1066,6 +1216,7 @@ impl AdaptivePortState {
                     widened_rtt,
                     reference_rate,
                     gate,
+                    min_queue_slots,
                 );
                 Self::rank_candidates(&mut cands);
             }
@@ -1099,6 +1250,7 @@ impl AdaptivePortState {
     /// （可因包络放宽跑多次）与活跃目标计算复用。
     fn scan_envelope<B: AdaptiveBackend>(
         backends: &[Arc<B>],
+        min_queue_slots: usize,
     ) -> (Vec<EnvelopeObs>, u32, u64, u64, usize) {
         let mut obs: Vec<EnvelopeObs> = backends
             .iter()
@@ -1125,7 +1277,7 @@ impl AdaptivePortState {
         let mut healthy = 0usize;
         for (i, b) in backends.iter().enumerate() {
             let o = &mut obs[i];
-            if o.cap == 0 || o.q_len >= o.cap.saturating_sub(2) || o.stalled {
+            if o.cap.saturating_sub(o.q_len) <= min_queue_slots.saturating_add(1) || o.stalled {
                 continue;
             }
             o.alive = true;
@@ -1189,6 +1341,7 @@ impl AdaptivePortState {
         max_rtt: u64,
         reference_rate: u64,
         g: EnvelopeGate,
+        min_queue_slots: usize,
     ) -> Vec<Candidate> {
         let mut cands = Vec::with_capacity(backends.len());
         // 组内最大实测容量（饱和门控样本）：防饿地板的输入。BDP 下界不参与地板
@@ -1205,7 +1358,7 @@ impl AdaptivePortState {
             // 排除子原因（对齐 Go publishExcluded 的四类分列）：面板要回答的
             // 是"为什么没选它"。Rust 尚未镜像 Go 的排除原因观测位（前置欠账），
             // 仅做排除动作。
-            if o.cap == 0 || o.q_len >= o.cap.saturating_sub(2) || o.stalled {
+            if o.cap.saturating_sub(o.q_len) <= min_queue_slots.saturating_add(1) || o.stalled {
                 st.active.store(false, Ordering::Relaxed);
                 st.virtual_finish_ns.store(0, Ordering::Relaxed);
                 continue;
@@ -1593,6 +1746,24 @@ mod tests {
         b
     }
 
+    #[test]
+    fn batch_pick_excludes_backend_without_full_batch_headroom() {
+        let p = AdaptivePortState::default();
+        let almost_full = Arc::new(TestBackend::new(5_000));
+        // Capacity 32, free slots 9: insufficient for 8 frames plus 2 reserved.
+        almost_full.q_len.store(23, Ordering::Relaxed);
+        let ready = Arc::new(TestBackend::new(10_000));
+        let backends = vec![almost_full.clone(), ready.clone()];
+
+        let picked = p
+            .pick_with_min_queue_slots(&backends, None, ACTIVE4_PRESSURE, 8)
+            .unwrap();
+
+        assert_eq!(picked, 1, "batch must avoid a path without full-batch headroom");
+        assert!(!almost_full.sched.active.load(Ordering::Relaxed));
+        assert!(ready.sched.active.load(Ordering::Relaxed));
+    }
+
     // ---- 移植 Go adaptive_switch_test.go（单向时延切换/滞回/冷路径） ----
 
     /// 切换核心：当前活跃路径之外存在 egress 单向时延显著更好（> 滞回 slack）
@@ -1768,7 +1939,7 @@ mod tests {
         let backends = vec![Arc::new(cold), Arc::new(measured)];
         let p = AdaptivePortState::default();
         let (obs, min_rtt, max_rtt, reference_rate, _healthy) =
-            AdaptivePortState::scan_envelope(&backends);
+            AdaptivePortState::scan_envelope(&backends, 1);
         let gate = EnvelopeGate { rtt_mode: false, ret_window_us: 20_000 };
         let mut cands = p.build_candidates(
             crate::routing_policy::routing_policy_for_code(0),
@@ -1779,6 +1950,7 @@ mod tests {
             max_rtt,
             reference_rate,
             gate,
+            1,
         );
         AdaptivePortState::rank_candidates(&mut cands);
         assert_eq!(cands[0].idx, 1, "measured path must rank first");
@@ -1798,7 +1970,7 @@ mod tests {
         let backends = vec![Arc::new(b)];
         let p = AdaptivePortState::default();
         let (obs, min_rtt, max_rtt, reference_rate, _healthy) =
-            AdaptivePortState::scan_envelope(&backends);
+            AdaptivePortState::scan_envelope(&backends, 1);
         let gate = EnvelopeGate { rtt_mode: false, ret_window_us: 20_000 };
         let cands = p.build_candidates(
             crate::routing_policy::routing_policy_for_code(0),
@@ -1809,6 +1981,7 @@ mod tests {
             max_rtt,
             reference_rate,
             gate,
+            1,
         );
         // 单位 2ms：2 次超时 = 4ms，3 段重传 = 6ms，合计罚时 10ms（未触顶）。
         let mut clean = TestBackend::new(50_000);
@@ -1816,7 +1989,7 @@ mod tests {
         clean.sched.rate_bytes_per_sec.store(30_000_000, Ordering::Relaxed);
         let base = {
             let backends2 = vec![Arc::new(clean)];
-            let (obs2, min_rtt2, max_rtt2, ref2, _) = AdaptivePortState::scan_envelope(&backends2);
+            let (obs2, min_rtt2, max_rtt2, ref2, _) = AdaptivePortState::scan_envelope(&backends2, 1);
             p.build_candidates(
                 crate::routing_policy::routing_policy_for_code(0),
                 &obs2,
@@ -1826,6 +1999,7 @@ mod tests {
                 max_rtt2,
                 ref2,
                 gate,
+                1,
             )[0]
             .base_us
         };
@@ -1835,7 +2009,7 @@ mod tests {
         );
         // 0 = 显式禁用。
         p.set_sched_health_penalty_us(0);
-        let (obs3, min_rtt3, max_rtt3, ref3, _) = AdaptivePortState::scan_envelope(&backends);
+        let (obs3, min_rtt3, max_rtt3, ref3, _) = AdaptivePortState::scan_envelope(&backends, 1);
         let cands3 = p.build_candidates(
             crate::routing_policy::routing_policy_for_code(0),
             &obs3,
@@ -1845,6 +2019,7 @@ mod tests {
             max_rtt3,
             ref3,
             gate,
+            1,
         );
         assert_eq!(cands3[0].base_us, base);
     }
@@ -1886,6 +2061,21 @@ mod tests {
         assert_eq!(
             s.bdp_rate_bytes_per_sec.load(Ordering::Relaxed),
             70_000_000
+        );
+    }
+
+    #[test]
+    fn decayed_min_preserves_subsecond_decay_fraction() {
+        let decay_per_sec_ns = 500_000;
+        let mut floor = 10_000_000u64;
+        for _ in 0..4 {
+            floor = decayed_min_update(floor, 250_000_000, u64::MAX, decay_per_sec_ns);
+        }
+        assert_eq!(floor, 10_500_000);
+        // A lower observation still wins immediately.
+        assert_eq!(
+            decayed_min_update(floor, 250_000_000, 9_000_000, decay_per_sec_ns),
+            9_000_000
         );
     }
 
@@ -1938,6 +2128,24 @@ mod tests {
         assert!(paths[1].sched.active.load(Ordering::Relaxed));
         assert!(!paths[2].sched.active.load(Ordering::Relaxed));
         assert_eq!(p.active_paths.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn strict_latency_policy_keeps_single_path_under_high_pressure() {
+        let p = AdaptivePortState::default();
+        p.set_routing_algo("latency_strict");
+        let paths: Vec<_> = (0..4).map(|_| Arc::new(TestBackend::new(20_000))).collect();
+
+        // Multiple physical connections do not imply multipath scheduling:
+        // strict latency policy must keep exactly one selected backend active,
+        // even when aggregate queue pressure would open four paths in WFQ mode.
+        let chosen = p.pick(&paths, None, ACTIVE4_PRESSURE).unwrap();
+        assert!(paths[chosen].sched.active.load(Ordering::Relaxed));
+        assert_eq!(p.active_paths.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            paths.iter().filter(|b| b.sched.active.load(Ordering::Relaxed)).count(),
+            1
+        );
     }
 
     #[test]
@@ -1999,9 +2207,9 @@ mod tests {
     #[test]
     fn stalled_backend_is_unhealthy() {
         let b = TestBackend::new(20_000);
-        assert!(AdaptivePortState::healthy(&b));
+        assert!(AdaptivePortState::healthy(&b, 1));
         b.sched.mark_stalled();
-        assert!(!AdaptivePortState::healthy(&b));
+        assert!(!AdaptivePortState::healthy(&b, 1));
     }
 
     #[test]
@@ -2070,5 +2278,34 @@ mod fec_assignment_telemetry_tests {
         assert!(!s.snapshot().stalled);
         s.mark_stalled();
         assert!(s.snapshot().stalled);
+    }
+
+    #[test]
+    fn directional_measurement_metrics_are_exposed_in_snapshot() {
+        let s = SchedulerBackendState::default();
+        s.tx_delay_variation_ns.store(-12_000_000, Ordering::Relaxed);
+        s.tx_delay_variation_ewma_ns.store(-6_000_000, Ordering::Relaxed);
+        s.tx_delay_variation_samples.store(8, Ordering::Relaxed);
+        s.rx_probe_delay_variation_ns.store(3_000_000, Ordering::Relaxed);
+        s.rx_probe_delay_variation_samples.store(7, Ordering::Relaxed);
+        s.rx_reply_delay_variation_ns.store(-2_000_000, Ordering::Relaxed);
+        s.rx_reply_delay_variation_samples.store(6, Ordering::Relaxed);
+        s.peer_probe_loss_ppm.store(25_000, Ordering::Relaxed);
+        s.peer_probe_received.store(39, Ordering::Relaxed);
+        s.peer_probe_lost.store(1, Ordering::Relaxed);
+
+        let snapshot = s.snapshot();
+        assert!(!snapshot.absolute_one_way_delay_available);
+        assert_eq!(snapshot.clock_calibration_state, "unavailable");
+        assert_eq!(snapshot.tx_delay_variation_ns, -12_000_000);
+        assert_eq!(snapshot.tx_delay_variation_ewma_ns, -6_000_000);
+        assert_eq!(snapshot.tx_delay_variation_samples, 8);
+        assert_eq!(snapshot.rx_probe_delay_variation_ns, 3_000_000);
+        assert_eq!(snapshot.rx_probe_delay_variation_samples, 7);
+        assert_eq!(snapshot.rx_reply_delay_variation_ns, -2_000_000);
+        assert_eq!(snapshot.rx_reply_delay_variation_samples, 6);
+        assert_eq!(snapshot.peer_probe_loss_ppm, 25_000);
+        assert_eq!(snapshot.peer_probe_received, 39);
+        assert_eq!(snapshot.peer_probe_lost, 1);
     }
 }

@@ -202,18 +202,6 @@ impl DiagnosticHistory {
                     if ret > 0 {
                         m.insert("ret".into(), Some(ret as f64 / 1000.0));
                     }
-                    // 时钟偏移 θ 与不确定度 U（ns→ms）。纯观测值。
-                    if bool_at(c, &["scheduler", "clock_offset_converged"]) {
-                        m.insert("clk_sync".into(), Some(1.0));
-                        m.insert(
-                            "clk_off".into(),
-                            Some(i64_at(c, &["scheduler", "clock_offset_ns"]) as f64 / 1_000_000.0),
-                        );
-                        m.insert(
-                            "clk_unc".into(),
-                            Some(u64_at(c, &["scheduler", "clock_offset_unc_us"]) as f64 / 1000.0),
-                        );
-                    }
                     conns.push(DiagnosticConn {
                         id: id.clone(),
                         client,
@@ -519,9 +507,6 @@ mod tests {
                     "queued_bytes": 10,
                     "fwd_oneway_us": 1000,
                     "ret_oneway_us": 2000,
-                    "clock_offset_ns": 500000,
-                    "clock_offset_unc_us": 100,
-                    "clock_offset_converged": true,
                 }
             }],
         })
@@ -571,11 +556,10 @@ mod tests {
         let last = snap.points.last().unwrap();
         assert!(last.metrics.contains_key("online"));
         assert!(last.metrics.contains_key("fec_data"));
-        // conns 应包含 c1 且含 fwd/ret/clk。
+        // conns 应包含 c1 且含 fwd/ret 方向变化指标。
         let c1 = last.conns.iter().find(|c| c.id == "c1").expect("c1 present");
         assert!(c1.metrics.contains_key("fwd"));
         assert!(c1.metrics.contains_key("ret"));
-        assert!(c1.metrics.contains_key("clk_sync"));
     }
 
     #[test]

@@ -470,9 +470,8 @@ pub struct Client {
     pub config: Arc<ClientConfig>,
     pub conn_infos: Arc<Vec<Arc<ConnInfo>>>,
     pub socks5: Option<Arc<Socks5Proxy>>,
-    // 跨路径探针调度器（每客户端一个；握手协商 RTTProbe/ClockOffset 后 enable）。
+    // 跨路径方向性 RTT 探针调度器（每客户端一个）。
     pub rtt_probe: Mutex<Option<Arc<crate::probe_scheduler::RttProbeScheduler>>>,
-    pub clock_offset: Mutex<Option<Arc<crate::probe_scheduler::ClockOffsetScheduler>>>,
     // probe_min_half_rtt_us 配置值：物理锚定下界（µs），探针调度器每次重算读取。
     pub probe_min_half_rtt_us: u64,
     // 面板统计
@@ -904,7 +903,14 @@ fn start_client_peer_active_broadcaster(cl: &Arc<Client>) {
                     guard.as_ref().cloned()
                 };
                 if let Some(tx) = tx {
-                    let _ = tx.try_send(crate::protocol::append_active_paths_frame(bitmap));
+                    if tx
+                        .try_send(crate::protocol::append_active_paths_frame(bitmap))
+                        .is_ok()
+                    {
+                        if let Some(n) = &b.notify {
+                            n.wake();
+                        }
+                    }
                 }
             }
         });
@@ -1188,29 +1194,7 @@ pub fn start_client(args: &Args, config_path: &str, ctx: Arc<RuntimeCtx>) -> Res
         }),
         Box::new(move || probe_min_half),
     );
-    let clock_offset = crate::probe_scheduler::ClockOffsetScheduler::new(
-        Box::new({
-            let ci = conn_infos.clone();
-            move |i: usize| {
-                ci.get(i).and_then(|c| {
-                    c.backend
-                        .lock()
-                        .as_ref()
-                        .map(|b| b.clone() as Arc<dyn crate::probe_scheduler::ProbeTarget>)
-                })
-            }
-        }),
-        Box::new({
-            let ci = conn_infos.clone();
-            move || {
-                ci.iter()
-                    .enumerate()
-                    .filter(|(_, c)| c.backend.lock().is_some())
-                    .map(|(i, _)| i)
-                    .collect()
-            }
-        }),
-    );
+
 
     // 冷启动回带：状态文件按 client_id（MAC+PSK 派生）绑定，配置变更后旧令牌
     // 自动失效；带上令牌的第一次握手就能接回既有会话，不必等 120 秒销毁期。
@@ -1269,7 +1253,6 @@ pub fn start_client(args: &Args, config_path: &str, ctx: Arc<RuntimeCtx>) -> Res
         conn_infos,
         socks5: socks5.clone(),
         rtt_probe: Mutex::new(Some(rtt_probe)),
-        clock_offset: Mutex::new(Some(clock_offset)),
         probe_min_half_rtt_us: probe_min_half,
         tx_bytes: AtomicU64::new(0),
         rx_bytes: AtomicU64::new(0),
@@ -1297,18 +1280,7 @@ pub fn start_client(args: &Args, config_path: &str, ctx: Arc<RuntimeCtx>) -> Res
     };
     let client = Arc::new(client);
 
-    // 注入会话级双向时钟偏移 θ 读取器（供连接快照暴露收敛状态；对齐 Go
-    // SetClockOffsetTheta）。θ 由探针调度器发布，快照路径读取并发布到后端原子。
-    tx_port.set_clock_offset_theta({
-        let cl = client.clone();
-        move || {
-            cl.clock_offset
-                .lock()
-                .as_ref()
-                .map(|c| c.theta_ns())
-                .unwrap_or((0, 0, false))
-        }
-    });
+    // v7 不发布旧四时间戳时钟偏移估计；绝对单向时延保持 unavailable。
 
     crate::api::start_dashboard_sampler(client.clone(), ctx.clone());
 
@@ -1665,10 +1637,8 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
         } else {
             0
         },
-        // 声明支持跨路径 RTT 探针 + 双向时钟偏移探针；服务端同意后才启用调度器
-        // （对齐 Go client.go 握手请求，恒声明）。
+        // v7 使用配对单调时钟测量帧；不再请求旧四时间戳时钟偏移探针。
         rtt_probe: true,
-        clock_offset: true,
         brutal_groups: true,
         brutal_total_tx: cl.brutal_up,
         brutal_total_rx: cl.brutal_down,
@@ -1716,12 +1686,6 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
             r.enable();
         }
     }
-    if resp.clock_offset {
-        if let Some(c) = cl.clock_offset.lock().as_ref() {
-            c.enable();
-        }
-    }
-
     // TLS + TLSVPN 握手都已完成，现在才启用 Brutal。优先采用服务端裁剪后的
     // group 总预算；若对端未返回 group 语义，则兼容旧端，按本地逐连接预算应用。
     if cl.brutal && client_tx_rate_bps > 0 && cl.socks5.is_none() {
@@ -2002,7 +1966,7 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
         Arc::new(mio::Waker::new(poll.registry(), TOKEN_WAKE).expect("Waker init"));
     let rtt_cache = Arc::new(AtomicU32::new(50000));
     let (tx, rx) = bounded(1024);
-    // 跨路径探针投递通道（cap 8，对齐 Go backend.probeCh）。发送循环在下方排空。
+    // 跨路径探针投递通道（cap 33）。发送循环在下方排空。
     let (probe_tx, probe_rx) = bounded(33);
     let backend = Arc::new(Backend {
         fec_fence_gen: std::sync::atomic::AtomicU64::new(0),
@@ -2030,9 +1994,6 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
     // 后端注册：事件驱动探针调度器立即发起一轮（对齐 Go 注册后 rttProbe.kick）。
     if let Some(r) = cl.rtt_probe.lock().as_ref() {
         r.kick();
-    }
-    if let Some(c) = cl.clock_offset.lock().as_ref() {
-        c.kick();
     }
 
     cl.live_conns.fetch_add(1, Ordering::Relaxed);
@@ -2286,20 +2247,11 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
                                 }
                             }
 
-                            // 跨路径 RTT/时钟偏移探针（seq==0, kind 0x03-0x06）前置
-                            // 拦截，与 Go 读循环一致（server.go/client.go）：探针在
-                            // FEC 门控之前被拦截，即使无 FEC 会话也可用。协商后
-                            // 投递给调度器（非阻塞 on_frame），否则丢弃（防御性，
-                            // 绝不因探针断连）。
-                            if seq == 0 && crate::clock_offset::is_probe_payload(&data) {
-                                if crate::rtt_probe::is_rtt_probe_frame(&data) {
-                                    if let Some(r) = cl.rtt_probe.lock().as_ref() {
-                                        r.on_frame(&data, conn_index);
-                                    }
-                                } else if crate::clock_offset::is_clock_offset_frame(&data) {
-                                    if let Some(c) = cl.clock_offset.lock().as_ref() {
-                                        c.on_frame(&data, conn_index);
-                                    }
+                            // v7 配对测量探针在 FEC 门控之前分流；旧 v6
+                            // RTT/clock kinds 不匹配此识别器，必须进入严格控制解析并拒绝。
+                            if seq == 0 && crate::measurement_probe::is_measurement_probe_frame(&data) {
+                                if let Some(r) = cl.rtt_probe.lock().as_ref() {
+                                    r.on_frame(&data, conn_index);
                                 }
                                 release_frame_vec(data);
                                 continue;
@@ -2426,6 +2378,25 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
         // ---- 上行：端口唤醒时拉帧成批发送 ----
         let ic_tx_ref = ic_tx.as_deref();
         send_buf.clear();
+        let mut probe_patch_offsets = [(0usize, 0u8); 33];
+        let mut probe_patch_count = 0usize;
+        // 控制帧优先：先排空有界探针队列，再拉取数据批次，避免持续数据流推迟 RTT/时钟探针。
+        // 队列容量固定为 33；本轮最多处理当前已排队的控制帧，随后进入数据批次。
+        // TLS 仍有待冲刷密文时不取出探针，避免时间戳早于实际可发送时机。
+        if !tls.wants_write() {
+        // 排空跨路径探针帧（RTT/时钟偏移，seq==0 控制帧）：与数据帧同批写出，
+        // 探针在 Write 前 patch send_ts（固定偏移），即使排队也测得精确发送时刻。
+        // 对齐 Go writeProbe（appendPaddedFrame 逐帧随机桶尺寸，与记录/保活同尺寸
+        // 分布，消除流量特征）。
+        for _ in 0..33 {
+            let Ok(payload) = probe_rx.try_recv() else { break; };
+            let start = send_buf.len();
+            append_padded_frame_with_limit(&mut send_buf, 0, &payload, None, pad_record_limit);
+            let kind = payload.first().copied().unwrap_or(0);
+            probe_patch_offsets[probe_patch_count] = (start, kind);
+            probe_patch_count += 1;
+        }
+        }
         let mut tx_packets_batch = 0u64;
         let mut written_batch = TxFrameTotals::default();
         let mut pad_bytes_batch = 0usize;
@@ -2471,25 +2442,7 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
             };
         }
 
-        // 排空跨路径探针帧（RTT/时钟偏移，seq==0 控制帧）：与数据帧同批写出，
-        // 探针在 Write 前 patch send_ts（固定偏移），即使排队也测得精确发送时刻。
-        // 对齐 Go writeProbe（appendPaddedFrame 逐帧随机桶尺寸，与记录/保活同尺寸
-        // 分布，消除流量特征）。
-        while let Ok(payload) = probe_rx.try_recv() {
-            let start = send_buf.len();
-            append_padded_frame_with_limit(&mut send_buf, 0, &payload, None, pad_record_limit);
-            let kind = payload.first().copied().unwrap_or(0);
-            let now_ns = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0);
-            if kind == crate::protocol::CONTROL_KIND_RTT_PROBE {
-                crate::rtt_probe::patch_rtt_probe_send_ts_at(&mut send_buf, start, now_ns);
-            } else if kind == crate::protocol::CONTROL_KIND_CLOCK_PROBE {
-                crate::clock_offset::patch_clock_offset_send_ts_at(&mut send_buf, start, now_ns);
-            }
-        }
-
+        
         if send_buf.is_empty()
             && !tls.wants_write()
             && last_keepalive.elapsed() > Duration::from_secs(4)
@@ -2505,6 +2458,14 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
             // 见 SchedulerBackendState::note_capacity_sample）。加密写与下面的
             // write_tls 冲刷循环逐段累计，入 note_write 窗口；WouldBlock 立即
             // 返回耗时≈0，无害。
+            // Patch timestamps only after data batching/padding, immediately before TLS enqueue.
+            for &(start, kind) in &probe_patch_offsets[..probe_patch_count] {
+                if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_PROBE {
+                    crate::measurement_probe::patch_measurement_send_ts_at(&mut send_buf, start, crate::rtt_probe::monotonic_ns());
+                } else if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_REPLY {
+                    crate::measurement_probe::patch_measurement_reply_ts_at(&mut send_buf, start, crate::rtt_probe::monotonic_ns());
+                }
+            }
             let w_start = Instant::now();
             if let Err(e) = tls.writer().write_all(&send_buf) {
                 close_reason = format!("tls plaintext writer failed: {e}");
@@ -2644,9 +2605,6 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
     // 后端消失：探针调度器重算时跳过该连接（对齐 Go 断开后 probeActiveConns 收窄）。
     if let Some(r) = cl.rtt_probe.lock().as_ref() {
         r.kick();
-    }
-    if let Some(c) = cl.clock_offset.lock().as_ref() {
-        c.kick();
     }
     cl.live_conns.fetch_sub(1, Ordering::Relaxed);
     *ci.state.lock() = "retrying".into();

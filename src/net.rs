@@ -1461,7 +1461,7 @@ pub struct Backend {
     pub rtt_cache: Arc<AtomicU32>,
     pub notify: Option<Arc<BackendNotify>>,
     pub scheduler: Arc<SchedulerBackendState>,
-    /// 跨路径探针/回包投递通道（cap 8，对齐 Go backend.probeCh）。发送循环排空，
+    /// 跨路径探针/回包投递通道（cap 33）。发送循环排空，
     /// 读循环经 on_frame 投递回调度器。None = 探针未接线（该连接不参与探针）。
     /// Mutex 包裹以允许 Arc<Backend> 后的延迟设置（服务端握手时才有 connIndex）。
     pub probe_ch: Mutex<Option<Sender<Vec<u8>>>>,
@@ -1522,11 +1522,24 @@ impl AdaptiveBackend for Backend {
 /// 探针调度器的目标抽象实现：Backend 提供 probe_ch 投递与单向时延发布。
 impl crate::probe_scheduler::ProbeTarget for Backend {
     #[inline]
+    fn scheduler_state(&self) -> &SchedulerBackendState {
+        &self.scheduler
+    }
+
+    #[inline]
     fn push_probe(&self, payload: Vec<u8>) -> bool {
-        match self.probe_ch.lock().as_ref() {
+        let ok = match self.probe_ch.lock().as_ref() {
             Some(tx) => tx.try_send(payload).is_ok(),
             None => false,
+        };
+        if ok {
+            // Wake the owning mio event loop immediately so idle backends do not
+            // trap RTT/measurement probes in probe_ch until unrelated data arrives.
+            if let Some(n) = &self.notify {
+                n.wake();
+            }
         }
+        ok
     }
 
     #[inline]
@@ -1589,9 +1602,6 @@ pub struct AsyncPort {
     // 自适应选路/唤醒全部移到端口自己的 dispatch 线程——对齐 Go AsyncPort.run，
     // 把这些每帧成本从共享的 TAP 读线程上摘掉并按批摊薄。
     dispatch_tx: std::sync::OnceLock<Sender<FramePayload>>,
-    // 本端口所属会话的双向时钟偏移 θ 读取器（快照暴露收敛状态；对齐 Go
-    // SetClockOffsetTheta）。None = 未注入（测试直构/无探针）。
-    clock_offset_theta: Mutex<Option<Arc<dyn Fn() -> (i64, u64, bool) + Send + Sync>>>,
 }
 
 /// TLSVPN_PORT_DISPATCH=1 启用端口级 dispatch 线程（候选旗标，ABBA 证据出来前默认关）。
@@ -1628,7 +1638,6 @@ impl AsyncPort {
             parity_sent: AtomicU64::new(0),
             sequence_exhausted: AtomicBool::new(false),
             dispatch_tx: std::sync::OnceLock::new(),
-            clock_offset_theta: Mutex::new(None),
         }
     }
 
@@ -1648,12 +1657,6 @@ impl AsyncPort {
     /// 门按此窗口判定。
     pub fn set_sched_envelope_ms(&self, ms: i64) {
         self.adaptive.set_sched_envelope_ms(ms);
-    }
-
-    /// 注入本端口所属会话的双向时钟偏移 θ 读取器（供快照暴露收敛状态；对齐 Go
-    /// SetClockOffsetTheta）。θ 是会话级状态，快照路径统一读取并发布到各后端原子。
-    pub fn set_clock_offset_theta(&self, f: impl Fn() -> (i64, u64, bool) + Send + Sync + 'static) {
-        *self.clock_offset_theta.lock() = Some(Arc::new(f));
     }
 
     /// 热更 FEC parity 分发策略 + near 窗口（对齐 Go AsyncPort.SetFecStrategy/窗口
@@ -1760,17 +1763,6 @@ impl AsyncPort {
     }
 
     pub fn diagnostic_paths(&self) -> Vec<(String, u32, SchedulerSnapshot)> {
-        // 会话级 θ 统一发布到各后端原子，快照读取（对齐 Go schedulerSnapshot 的
-        // clockOffsetTheta 注入）。仅当已注入且已收敛时发布非零值。
-        let theta = self.clock_offset_theta.lock().as_ref().map(|f| f());
-        if let Some((th, unc, ok)) = theta {
-            for b in self.backends.read().iter() {
-                let st = &b.scheduler;
-                st.clock_offset_ns.store(th, Ordering::Relaxed);
-                st.clock_offset_unc_us.store(unc, Ordering::Relaxed);
-                st.clock_offset_converged.store(ok, Ordering::Relaxed);
-            }
-        }
         self.backends
             .read()
             .iter()
@@ -1938,18 +1930,25 @@ impl AsyncPort {
         None
     }
 
-    fn backend_score(b: &Backend) -> Option<u32> {
-        // 生产后端都挂 owned_batches；水位必须读真正的队列而不是恒空的
-        // legacy 通道，否则"全部满载则分配 seq 前预丢弃"保护在生产路径上
-        // 永远不会触发，fallback 也不会跳过真正满的后端。
+    fn backend_has_capacity(b: &Backend, required_frames: usize) -> bool {
         let (q_len, capacity) = if let Some(queue) = b.owned_batches.as_deref() {
             (queue.len_hint(), queue.capacity_frames())
         } else {
             (b.ch.len(), b.ch.capacity().unwrap_or(4096))
         };
-        if capacity <= 2 || q_len >= capacity - 2 {
+        // Preserve the two-slot reserve and require room for the entire batch.
+        capacity.saturating_sub(q_len) > required_frames.saturating_add(1)
+    }
+
+    fn backend_score(b: &Backend) -> Option<u32> {
+        if !Self::backend_has_capacity(b, 1) {
             return None;
         }
+        let q_len = b
+            .owned_batches
+            .as_deref()
+            .map(|queue| queue.len_hint())
+            .unwrap_or_else(|| b.ch.len());
         let rtt = b.rtt_cache.load(Ordering::Relaxed);
         let mut penalty = if q_len > 10 {
             (q_len as u64 - 10) * 1000
@@ -1971,7 +1970,9 @@ impl AsyncPort {
     ) -> Option<usize> {
         let current = self.preferred.load(Ordering::Relaxed);
         let preferred = (current < backends.len()).then_some(current);
-        let picked = self.adaptive.pick(backends, preferred, incoming_bytes);
+        let picked = self
+            .adaptive
+            .pick_with_min_queue_slots(backends, preferred, incoming_bytes, 1);
         if let Some(idx) = picked {
             self.preferred.store(idx, Ordering::Relaxed);
         }
@@ -2201,12 +2202,10 @@ impl AsyncPort {
         }
     }
 
-    /// Go waitForBackendSlot：在消耗线路 seq 之前确认至少一个后端有空位。
-    /// dispatch 线程是这些后端唯一的批量生产者，因此观察到空位后、
-    /// 后续批量入队前不会被其它生产者抢走；拥塞时在这里等待，帧在
-    /// input 队列入口丢弃（seq 尚未分配，不制造线路序号洞）。
-    /// 返回 false = 无后端或进程退出，调用方直接丢弃当前帧。
-    fn wait_backend_slot(&self) -> bool {
+    /// Wait until one backend can accept the complete upcoming batch while
+    /// retaining the two reserved queue slots. The dispatch thread is the sole
+    /// batch producer, so the queue cannot become fuller before enqueue.
+    fn wait_backend_slots(&self, required_frames: usize) -> bool {
         loop {
             let backends = self.backends.read();
             if backends.is_empty() {
@@ -2214,7 +2213,7 @@ impl AsyncPort {
             }
             let ready = backends
                 .iter()
-                .any(|b| Self::backend_score(b).is_some());
+                .any(|b| Self::backend_has_capacity(b, required_frames));
             drop(backends);
             if ready {
                 return true;
@@ -2251,7 +2250,12 @@ impl AsyncPort {
         }
         let current = self.preferred.load(Ordering::Relaxed);
         let preferred = (current < backends.len()).then_some(current);
-        let picked = self.adaptive.pick(&backends, preferred, batch_bytes);
+        let picked = self.adaptive.pick_with_min_queue_slots(
+            &backends,
+            preferred,
+            batch_bytes,
+            batch.len(),
+        );
         if let Some(idx) = picked {
             self.preferred.store(idx, Ordering::Relaxed);
         }
@@ -2362,15 +2366,21 @@ fn dispatch_loop(port: std::sync::Weak<AsyncPort>, rx: Receiver<FramePayload>) {
             frame.release();
             continue;
         }
-        if !p.wait_backend_slot() {
-            frame.release();
-            p.drop_n(1);
-            continue;
-        }
         let mut batch_bytes = frame.len() as u64;
         batch.push(frame);
         if rx.is_empty() && batch_bytes < DISPATCH_BATCH_MAX_BYTES {
-            std::thread::sleep(Duration::from_micros(DISPATCH_COALESCE_US));
+            // Give a sparse burst one bounded coalescing opportunity without
+            // imposing a fixed sleep on sustained traffic. A producer that
+            // supplies the next frame wakes this wait immediately; only an
+            // actually idle queue pays the full coalescing timeout.
+            if let Ok(f) = rx.recv_timeout(Duration::from_micros(DISPATCH_COALESCE_US)) {
+                if f.is_empty() {
+                    f.release();
+                } else {
+                    batch_bytes += f.len() as u64;
+                    batch.push(f);
+                }
+            }
         }
         while batch_bytes < DISPATCH_BATCH_MAX_BYTES {
             match rx.try_recv() {
@@ -2384,6 +2394,14 @@ fn dispatch_loop(port: std::sync::Weak<AsyncPort>, rx: Receiver<FramePayload>) {
                 }
                 Err(_) => break,
             }
+        }
+        if !p.wait_backend_slots(batch.len()) {
+            let dropped = batch.len() as u64;
+            for frame in batch.drain(..) {
+                frame.release();
+            }
+            p.drop_n(dropped);
+            continue;
         }
         p.dispatch_owned_batch(&mut batch, batch_bytes);
     }
@@ -4827,5 +4845,36 @@ mod tests {
         assert!(clean_policy_routing_cmds(&s).is_empty());
         assert_eq!(PolicyRoutingSpec::default().priority_label(), "auto");
         assert_eq!(policy_spec().priority_label(), "1000");
+    }
+
+    #[test]
+    fn push_probe_wakes_owning_notify_poller() {
+        use crate::probe_scheduler::ProbeTarget;
+
+        let poll = mio::Poll::new().unwrap();
+        let waker = Arc::new(mio::Waker::new(poll.registry(), mio::Token(99)).unwrap());
+        let dirty = Arc::new(ArrayQueue::new(4));
+        let token = mio::Token(7);
+        let notify = Arc::new(BackendNotify::new(waker, dirty.clone(), token));
+        let (tx, _rx) = crossbeam_channel::bounded(1);
+        let (probe_tx, probe_rx) = crossbeam_channel::bounded(4);
+        let backend = Backend {
+            fec_fence_gen: AtomicU64::new(0),
+            ch: tx,
+            owned_batches: None,
+            conn_id: Arc::new(Mutex::new("test-conn".into())),
+            rtt_cache: Arc::new(AtomicU32::new(0)),
+            notify: Some(notify.clone()),
+            scheduler: Arc::new(SchedulerBackendState::default()),
+            probe_ch: Mutex::new(Some(probe_tx)),
+            conn_index: AtomicUsize::new(0),
+            peer_active_at: AtomicU64::new(0),
+        };
+
+        assert!(!notify.pending());
+        assert!(backend.push_probe(vec![1, 2, 3]));
+        assert!(notify.pending(), "push_probe must wake idle backend poller");
+        assert_eq!(dirty.pop(), Some(token));
+        assert_eq!(probe_rx.try_recv().unwrap(), vec![1, 2, 3]);
     }
 }

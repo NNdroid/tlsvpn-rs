@@ -18,7 +18,8 @@ pub mod api;
 pub mod buffer;
 pub mod client;
 pub mod client_state;
-pub mod clock_offset;
+pub mod directional_metrics;
+pub mod measurement_probe;
 pub mod crypto;
 pub mod fec;
 pub mod frame;
@@ -150,8 +151,8 @@ struct ConfigFile {
     pad_mode: String,
     socks5: String,
     brutal: bool,
-    brutal_up: u64,
-    brutal_down: u64,
+    brutal_up: Option<u64>,
+    brutal_down: Option<u64>,
     #[serde(default)]
     traffic_days: i64,
     #[serde(default)]
@@ -355,16 +356,9 @@ fn load_config_file(path: &str) -> Result<Args, String> {
         // 否则 0 会被当成合法 MTU 传给 TAP 设备
         mtu: if cfg.mtu == 0 { 1500 } else { cfg.mtu },
         brutal: cfg.brutal,
-        brutal_up: if cfg.brutal_up == 0 {
-            100
-        } else {
-            cfg.brutal_up
-        },
-        brutal_down: if cfg.brutal_down == 0 {
-            500
-        } else {
-            cfg.brutal_down
-        },
+        // Option distinguishes an omitted field (default) from explicit 0 (unlimited).
+        brutal_up: cfg.brutal_up.unwrap_or(100),
+        brutal_down: cfg.brutal_down.unwrap_or(500),
         traffic_days: if cfg.traffic_days == 0 {
             30
         } else {
@@ -1202,6 +1196,37 @@ mod tests {
   }
 }
 "#;
+
+    #[test]
+    fn brutal_rates_distinguish_missing_from_explicit_zero() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("tlsvpn-brutal-rates-{}.json", std::process::id()));
+
+        let mut omitted: serde_json::Value = serde_json::from_str(GO_CLIENT_CONFIG).unwrap();
+        omitted.as_object_mut().unwrap().remove("brutal_up");
+        omitted.as_object_mut().unwrap().remove("brutal_down");
+        std::fs::write(&path, serde_json::to_vec(&omitted).unwrap()).unwrap();
+        let args = load_config_file(path.to_str().unwrap()).unwrap();
+        assert_eq!(args.brutal_up, 100);
+        assert_eq!(args.brutal_down, 500);
+
+        let explicit_zero = GO_CLIENT_CONFIG
+            .replace("\"brutal_up\": 100", "\"brutal_up\": 0")
+            .replace("\"brutal_down\": 500", "\"brutal_down\": 0");
+        std::fs::write(&path, &explicit_zero).unwrap();
+        let args = load_config_file(path.to_str().unwrap()).unwrap();
+        assert_eq!(args.brutal_up, 0);
+        assert_eq!(args.brutal_down, 0);
+
+        let mixed = GO_CLIENT_CONFIG
+            .replace("\"brutal_up\": 100", "\"brutal_up\": 0")
+            .replace("\"brutal_down\": 500", "\"brutal_down\": 250");
+        std::fs::write(&path, &mixed).unwrap();
+        let args = load_config_file(path.to_str().unwrap()).unwrap();
+        assert_eq!(args.brutal_up, 0);
+        assert_eq!(args.brutal_down, 250);
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn go_config_files_parse_verbatim() {
