@@ -11,13 +11,15 @@ use std::time::{Duration, Instant};
 pub const ABS_OWD_WIRE_LEN: usize = 42;
 pub const ABS_OWD_OFF_KIND: usize = 0;
 pub const ABS_OWD_OFF_FLAGS: usize = 1;
-pub const ABS_OWD_OFF_SEQUENCE: usize = 2;
-pub const ABS_OWD_OFF_SEND_MAX_ERR_US: usize = 6;
+pub const ABS_OWD_OFF_EPOCH: usize = 2;
+pub const ABS_OWD_OFF_SEQUENCE: usize = 6;
 pub const ABS_OWD_OFF_SEND_WALL_NS: usize = 10;
 pub const ABS_OWD_OFF_PEER_RECV_WALL_NS: usize = 18;
 pub const ABS_OWD_OFF_PEER_SEND_WALL_NS: usize = 26;
 pub const ABS_OWD_OFF_PEER_MAX_ERR_US: usize = 34;
 pub const ABS_OWD_OFF_RESERVED: usize = 38;
+
+pub const ABS_OWD_FLAG_PEER_UNSYNCED: u8 = 0x01;
 
 pub const DEFAULT_CLOCK_MAX_ERROR_US: u32 = 5000;
 pub const MIN_CLOCK_MAX_ERROR_US: u32 = 100;
@@ -150,28 +152,30 @@ pub fn get_cached_clock_calibration() -> ClockCalibration {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AbsOwdFrame {
     pub kind: u8,
+    pub flags: u8,
+    pub epoch: u32,
     pub sequence: u32,
-    pub send_max_err_us: u32,
     pub send_wall_ns: u64,
     pub peer_recv_wall_ns: u64,
     pub peer_send_wall_ns: u64,
     pub peer_max_err_us: u32,
 }
 
-pub fn append_abs_owd_probe_frame(dst: &mut Vec<u8>, seq: u32, send_max_err_us: u32) {
+pub fn append_abs_owd_probe_frame(dst: &mut Vec<u8>, epoch: u32, seq: u32) {
     let start = dst.len();
     dst.resize(start + ABS_OWD_WIRE_LEN, 0);
     dst[start + ABS_OWD_OFF_KIND] = CONTROL_KIND_ABS_OWD_PROBE;
+    dst[start + ABS_OWD_OFF_EPOCH..start + ABS_OWD_OFF_EPOCH + 4]
+        .copy_from_slice(&epoch.to_be_bytes());
     dst[start + ABS_OWD_OFF_SEQUENCE..start + ABS_OWD_OFF_SEQUENCE + 4]
         .copy_from_slice(&seq.to_be_bytes());
-    dst[start + ABS_OWD_OFF_SEND_MAX_ERR_US..start + ABS_OWD_OFF_SEND_MAX_ERR_US + 4]
-        .copy_from_slice(&send_max_err_us.to_be_bytes());
 }
 
 pub fn append_abs_owd_reply_frame(
     dst: &mut Vec<u8>,
+    flags: u8,
+    epoch: u32,
     seq: u32,
-    send_max_err_us: u32,
     send_wall_ns: u64,
     peer_recv_wall_ns: u64,
     peer_max_err_us: u32,
@@ -179,10 +183,11 @@ pub fn append_abs_owd_reply_frame(
     let start = dst.len();
     dst.resize(start + ABS_OWD_WIRE_LEN, 0);
     dst[start + ABS_OWD_OFF_KIND] = CONTROL_KIND_ABS_OWD_REPLY;
+    dst[start + ABS_OWD_OFF_FLAGS] = flags;
+    dst[start + ABS_OWD_OFF_EPOCH..start + ABS_OWD_OFF_EPOCH + 4]
+        .copy_from_slice(&epoch.to_be_bytes());
     dst[start + ABS_OWD_OFF_SEQUENCE..start + ABS_OWD_OFF_SEQUENCE + 4]
         .copy_from_slice(&seq.to_be_bytes());
-    dst[start + ABS_OWD_OFF_SEND_MAX_ERR_US..start + ABS_OWD_OFF_SEND_MAX_ERR_US + 4]
-        .copy_from_slice(&send_max_err_us.to_be_bytes());
     dst[start + ABS_OWD_OFF_SEND_WALL_NS..start + ABS_OWD_OFF_SEND_WALL_NS + 8]
         .copy_from_slice(&send_wall_ns.to_be_bytes());
     dst[start + ABS_OWD_OFF_PEER_RECV_WALL_NS..start + ABS_OWD_OFF_PEER_RECV_WALL_NS + 8]
@@ -192,11 +197,18 @@ pub fn append_abs_owd_reply_frame(
 }
 
 pub fn parse_abs_owd_frame(payload: &[u8]) -> Result<AbsOwdFrame, &'static str> {
-    if payload.len() != ABS_OWD_WIRE_LEN || payload[ABS_OWD_OFF_FLAGS] != 0 {
+    if payload.len() != ABS_OWD_WIRE_LEN {
         return Err("malformed abs_owd frame");
     }
     let kind = payload[ABS_OWD_OFF_KIND];
+    let flags = payload[ABS_OWD_OFF_FLAGS];
     if kind != CONTROL_KIND_ABS_OWD_PROBE && kind != CONTROL_KIND_ABS_OWD_REPLY {
+        return Err("malformed abs_owd frame");
+    }
+    if kind == CONTROL_KIND_ABS_OWD_PROBE && flags != 0 {
+        return Err("malformed abs_owd frame");
+    }
+    if kind == CONTROL_KIND_ABS_OWD_REPLY && (flags & !ABS_OWD_FLAG_PEER_UNSYNCED) != 0 {
         return Err("malformed abs_owd frame");
     }
     let reserved = u32::from_be_bytes(
@@ -209,13 +221,14 @@ pub fn parse_abs_owd_frame(payload: &[u8]) -> Result<AbsOwdFrame, &'static str> 
     }
     let fr = AbsOwdFrame {
         kind,
-        sequence: u32::from_be_bytes(
-            payload[ABS_OWD_OFF_SEQUENCE..ABS_OWD_OFF_SEQUENCE + 4]
+        flags,
+        epoch: u32::from_be_bytes(
+            payload[ABS_OWD_OFF_EPOCH..ABS_OWD_OFF_EPOCH + 4]
                 .try_into()
                 .unwrap(),
         ),
-        send_max_err_us: u32::from_be_bytes(
-            payload[ABS_OWD_OFF_SEND_MAX_ERR_US..ABS_OWD_OFF_SEND_MAX_ERR_US + 4]
+        sequence: u32::from_be_bytes(
+            payload[ABS_OWD_OFF_SEQUENCE..ABS_OWD_OFF_SEQUENCE + 4]
                 .try_into()
                 .unwrap(),
         ),
@@ -240,7 +253,7 @@ pub fn parse_abs_owd_frame(payload: &[u8]) -> Result<AbsOwdFrame, &'static str> 
                 .unwrap(),
         ),
     };
-    if fr.sequence == 0 || fr.send_wall_ns == 0 {
+    if fr.epoch == 0 || fr.sequence == 0 || fr.send_wall_ns == 0 {
         return Err("malformed abs_owd frame");
     }
     if kind == CONTROL_KIND_ABS_OWD_PROBE
@@ -248,9 +261,13 @@ pub fn parse_abs_owd_frame(payload: &[u8]) -> Result<AbsOwdFrame, &'static str> 
     {
         return Err("malformed abs_owd frame");
     }
-    if kind == CONTROL_KIND_ABS_OWD_REPLY && (fr.peer_recv_wall_ns == 0 || fr.peer_send_wall_ns == 0)
-    {
-        return Err("malformed abs_owd frame");
+    if kind == CONTROL_KIND_ABS_OWD_REPLY {
+        if fr.peer_recv_wall_ns == 0 || fr.peer_send_wall_ns == 0 {
+            return Err("malformed abs_owd frame");
+        }
+        if (flags & ABS_OWD_FLAG_PEER_UNSYNCED) != 0 && fr.peer_max_err_us != 0 {
+            return Err("malformed abs_owd frame");
+        }
     }
     Ok(fr)
 }
@@ -445,38 +462,71 @@ mod tests {
     #[test]
     fn abs_owd_wire_layout_matches_go_golden_vectors() {
         let mut probe = vec![0u8; 10];
-        append_abs_owd_probe_frame(&mut probe, 0x0102_0304, 1500);
+        append_abs_owd_probe_frame(&mut probe, 0x0102_0304, 0x0506_0708);
         patch_abs_owd_send_wall_ts_at(&mut probe, 0, 0x1112_1314_1516_1718);
-        const WANT_PROBE: &str = "0a0001020304000005dc1112131415161718000000000000000000000000000000000000000000000000";
+        const WANT_PROBE: &str = "0a0001020304050607081112131415161718000000000000000000000000000000000000000000000000";
         assert_eq!(hex::encode(&probe[10..]), WANT_PROBE);
         let fr = parse_abs_owd_frame(&probe[10..]).unwrap();
         assert_eq!(fr.kind, CONTROL_KIND_ABS_OWD_PROBE);
-        assert_eq!(fr.sequence, 0x0102_0304);
-        assert_eq!(fr.send_max_err_us, 1500);
+        assert_eq!(fr.flags, 0);
+        assert_eq!(fr.epoch, 0x0102_0304);
+        assert_eq!(fr.sequence, 0x0506_0708);
         assert_eq!(fr.send_wall_ns, 0x1112_1314_1516_1718);
 
         let mut reply = vec![0u8; 10];
         append_abs_owd_reply_frame(
             &mut reply,
+            0,
             0x0102_0304,
-            1500,
+            0x0506_0708,
             0x1112_1314_1516_1718,
             0x191a_1b1c_1d1e_1f20,
             1200,
         );
         patch_abs_owd_reply_wall_ts_at(&mut reply, 0, 0x2122_2324_2526_2728);
-        const WANT_REPLY: &str = "0b0001020304000005dc1112131415161718191a1b1c1d1e1f202122232425262728000004b000000000";
+        const WANT_REPLY: &str = "0b0001020304050607081112131415161718191a1b1c1d1e1f202122232425262728000004b000000000";
         assert_eq!(hex::encode(&reply[10..]), WANT_REPLY);
         let rfr = parse_abs_owd_frame(&reply[10..]).unwrap();
         assert_eq!(rfr.kind, CONTROL_KIND_ABS_OWD_REPLY);
+        assert_eq!(rfr.flags, 0);
+        assert_eq!(rfr.epoch, 0x0102_0304);
+        assert_eq!(rfr.sequence, 0x0506_0708);
         assert_eq!(rfr.peer_max_err_us, 1200);
         assert_eq!(rfr.peer_send_wall_ns, 0x2122_2324_2526_2728);
 
-        // Malformed checks: short frame, nonzero flags, nonzero reserved.
+        // Unsynced reply uses flags=0x01 and peer_max_err_us=0 (no magic sentinel).
+        let mut unsync = vec![0u8; 10];
+        append_abs_owd_reply_frame(
+            &mut unsync,
+            ABS_OWD_FLAG_PEER_UNSYNCED,
+            0x0102_0304,
+            0x0506_0708,
+            0x1112_1314_1516_1718,
+            0x191a_1b1c_1d1e_1f20,
+            0,
+        );
+        patch_abs_owd_reply_wall_ts_at(&mut unsync, 0, 0x2122_2324_2526_2728);
+        const WANT_UNSYNC: &str = "0b0101020304050607081112131415161718191a1b1c1d1e1f2021222324252627280000000000000000";
+        assert_eq!(hex::encode(&unsync[10..]), WANT_UNSYNC);
+        let ufr = parse_abs_owd_frame(&unsync[10..]).unwrap();
+        assert_eq!(ufr.flags, ABS_OWD_FLAG_PEER_UNSYNCED);
+        assert_eq!(ufr.peer_max_err_us, 0);
+
+        // Malformed checks: short frame, zero epoch, probe flags, unknown reply flag,
+        // unsynced flag with nonzero peer_max_err_us, nonzero reserved.
         assert!(parse_abs_owd_frame(&probe[10..probe.len() - 1]).is_err());
-        let mut bad_flags = probe[10..].to_vec();
-        bad_flags[ABS_OWD_OFF_FLAGS] = 1;
-        assert!(parse_abs_owd_frame(&bad_flags).is_err());
+        let mut zero_epoch = probe[10..].to_vec();
+        zero_epoch[ABS_OWD_OFF_EPOCH..ABS_OWD_OFF_EPOCH + 4].fill(0);
+        assert!(parse_abs_owd_frame(&zero_epoch).is_err());
+        let mut bad_probe_flags = probe[10..].to_vec();
+        bad_probe_flags[ABS_OWD_OFF_FLAGS] = ABS_OWD_FLAG_PEER_UNSYNCED;
+        assert!(parse_abs_owd_frame(&bad_probe_flags).is_err());
+        let mut bad_reply_flags = reply[10..].to_vec();
+        bad_reply_flags[ABS_OWD_OFF_FLAGS] = 0x02;
+        assert!(parse_abs_owd_frame(&bad_reply_flags).is_err());
+        let mut bad_unsync = reply[10..].to_vec();
+        bad_unsync[ABS_OWD_OFF_FLAGS] = ABS_OWD_FLAG_PEER_UNSYNCED;
+        assert!(parse_abs_owd_frame(&bad_unsync).is_err());
         let mut bad_res = reply[10..].to_vec();
         bad_res[ABS_OWD_OFF_RESERVED + 3] = 1;
         assert!(parse_abs_owd_frame(&bad_res).is_err());

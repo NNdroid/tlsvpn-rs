@@ -175,6 +175,7 @@ struct RttFrame {
 struct AbsOwdPendingProbe {
     conn_index: usize,
     issued: Instant,
+    send_max_err_us: u64,
 }
 
 struct AbsOwdInboundFrame {
@@ -222,6 +223,7 @@ struct RttState {
     // 的时延地板（对齐 Go lastBackend，Arc 指针等同性判定）。
     last_target: HashMap<usize, Arc<dyn ProbeTarget>>,
     nonce: u32,
+    abs_owd_epoch: u32,
     abs_owd_seq: u32,
     abs_owd_tick: usize,
     abs_owd_pending: HashMap<u32, AbsOwdPendingProbe>,
@@ -256,8 +258,9 @@ impl RttProbeScheduler {
             stop_tx,
         };
         // run 线程拥有调度状态；句柄经 Arc 共享。
+        let init_epoch = (rand_u64() as u32).max(1);
         let state = RttState {
-            epoch: (rand_u64() as u32).max(1),
+            epoch: init_epoch,
             inbound_seq: DirectionalSequenceTracker::default(),
             return_seq: DirectionalSequenceTracker::default(),
             inbound_variation: HashMap::with_capacity(8),
@@ -271,6 +274,7 @@ impl RttProbeScheduler {
             recent_n: HashMap::with_capacity(32),
             last_target: HashMap::with_capacity(8),
             nonce: 0,
+            abs_owd_epoch: init_epoch,
             abs_owd_seq: 0,
             abs_owd_tick: 0,
             abs_owd_pending: HashMap::with_capacity(16),
@@ -462,24 +466,23 @@ impl RttProbeScheduler {
                 );
                 continue;
             }
-            state.abs_owd_seq = state.abs_owd_seq.wrapping_add(1);
-            if state.abs_owd_seq == 0 {
-                state.abs_owd_seq = 1;
+            let (epoch, seq, rolled) =
+                crate::measurement_probe::next_measurement_identity(state.abs_owd_epoch, state.abs_owd_seq);
+            state.abs_owd_epoch = epoch;
+            state.abs_owd_seq = seq;
+            if rolled {
+                state.abs_owd_pending.clear();
             }
-            let seq = state.abs_owd_seq;
             state.abs_owd_pending.insert(
                 seq,
                 AbsOwdPendingProbe {
                     conn_index: idx,
                     issued: now,
+                    send_max_err_us: cal.max_error_us,
                 },
             );
             let mut payload = Vec::with_capacity(crate::abs_owd::ABS_OWD_WIRE_LEN);
-            crate::abs_owd::append_abs_owd_probe_frame(
-                &mut payload,
-                seq,
-                cal.max_error_us.min(u32::MAX as u64) as u32,
-            );
+            crate::abs_owd::append_abs_owd_probe_frame(&mut payload, epoch, seq);
             if !b.push_probe(payload) {
                 state.abs_owd_pending.remove(&seq);
             }
@@ -492,17 +495,17 @@ impl RttProbeScheduler {
             let Some(b) = (self.resolve)(in_fr.src_conn) else {
                 return;
             };
-            // Sentinel > MAX_CLOCK_MAX_ERROR_US tells peer we are unsynced.
-            let peer_err = if cal.synced {
-                cal.max_error_us.min(u32::MAX as u64) as u32
+            let (flags, peer_err) = if cal.synced {
+                (0u8, cal.max_error_us.min(u32::MAX as u64) as u32)
             } else {
-                crate::abs_owd::MAX_CLOCK_MAX_ERROR_US + 1
+                (crate::abs_owd::ABS_OWD_FLAG_PEER_UNSYNCED, 0u32)
             };
             let mut payload = Vec::with_capacity(crate::abs_owd::ABS_OWD_WIRE_LEN);
             crate::abs_owd::append_abs_owd_reply_frame(
                 &mut payload,
+                flags,
+                in_fr.fr.epoch,
                 in_fr.fr.sequence,
-                in_fr.fr.send_max_err_us,
                 in_fr.fr.send_wall_ns,
                 in_fr.recv_wall_ns,
                 peer_err,
@@ -510,17 +513,25 @@ impl RttProbeScheduler {
             let _ = b.push_probe(payload);
             return;
         }
+        if in_fr.fr.epoch != state.abs_owd_epoch {
+            return;
+        }
+        match state.abs_owd_pending.get(&in_fr.fr.sequence) {
+            Some(p) if p.conn_index == in_fr.src_conn => {}
+            _ => return,
+        }
         let Some(p) = state.abs_owd_pending.remove(&in_fr.fr.sequence) else {
             return;
         };
         let Some(b) = (self.resolve)(p.conn_index) else {
             return;
         };
-        let peer_synced = in_fr.fr.peer_max_err_us <= crate::abs_owd::MAX_CLOCK_MAX_ERROR_US;
+        let peer_synced = (in_fr.fr.flags & crate::abs_owd::ABS_OWD_FLAG_PEER_UNSYNCED) == 0;
+        let local_err_us = cal.max_error_us.max(p.send_max_err_us);
         let max_bound = self.abs_owd_max_err_us.load(Ordering::Relaxed) as u64;
         let mut sample = crate::abs_owd::eval_abs_owd_sample(
             cal.synced,
-            cal.max_error_us,
+            local_err_us,
             peer_synced,
             in_fr.fr.peer_max_err_us as u64,
             max_bound,
@@ -1116,6 +1127,7 @@ mod tests {
             recent_n: HashMap::new(),
             last_target: HashMap::new(),
             nonce: 0,
+            abs_owd_epoch: 1,
             abs_owd_seq: 0,
             abs_owd_tick: 0,
             abs_owd_pending: HashMap::with_capacity(16),
@@ -1251,6 +1263,7 @@ mod tests {
             recent_n: HashMap::new(),
             last_target: HashMap::new(),
             nonce: 0,
+            abs_owd_epoch: 1,
             abs_owd_seq: 0,
             abs_owd_tick: 0,
             abs_owd_pending: HashMap::with_capacity(16),
@@ -1266,6 +1279,40 @@ mod tests {
         sched.recompute_all(&mut state);
         assert_eq!(target.state.fwd_one_way_us.load(Ordering::Relaxed), 2000);
         assert_eq!(target.state.ret_one_way_us.load(Ordering::Relaxed), 2000);
+
+        // Verify epoch and src_conn guards do NOT consume a legitimate pending probe.
+        let now = Instant::now();
+        let base = 1_700_000_000_000_000_000u64;
+        state.abs_owd_epoch = 7;
+        state.abs_owd_pending.insert(
+            42,
+            AbsOwdPendingProbe {
+                conn_index: 3,
+                issued: now,
+                send_max_err_us: 4000,
+            },
+        );
+        let mk_reply = |epoch: u32, src_conn: usize| AbsOwdInboundFrame {
+            fr: crate::abs_owd::AbsOwdFrame {
+                kind: crate::protocol::CONTROL_KIND_ABS_OWD_REPLY,
+                flags: 0,
+                epoch,
+                sequence: 42,
+                send_wall_ns: base,
+                peer_recv_wall_ns: base + 10_000_000,
+                peer_send_wall_ns: base + 11_000_000,
+                peer_max_err_us: 500,
+            },
+            src_conn,
+            recv_wall_ns: base + 21_000_000,
+            recv_ms: 1_700_000_000_000,
+        };
+        sched.handle_abs_owd_frame(&mut state, mk_reply(6, 3));
+        assert!(state.abs_owd_pending.contains_key(&42), "wrong epoch must not consume pending probe");
+        sched.handle_abs_owd_frame(&mut state, mk_reply(7, 9));
+        assert!(state.abs_owd_pending.contains_key(&42), "wrong src_conn must not consume pending probe");
+        sched.handle_abs_owd_frame(&mut state, mk_reply(7, 3));
+        assert!(!state.abs_owd_pending.contains_key(&42), "matching epoch+src_conn should consume pending probe");
     }
 
 }
