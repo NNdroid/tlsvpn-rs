@@ -2310,7 +2310,8 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
             close_reason = format!("mio poll failed: {e}");
             break;
         }
-        batch_cork.maybe_flush(&sock, Instant::now());
+        let post_poll_now = Instant::now();
+        batch_cork.maybe_flush(&sock, post_poll_now);
 
         let mut woken = false;
         let mut readable = false;
@@ -2329,7 +2330,7 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
         // 窗会把握手期累积的重传全记进 delta（对齐 Go sampleRTT 的 noteRetrans）。
         // 内核 RTT 有效化（decayed-min 地板）与容量结算（饱和门控 + BDP 下界）
         // 同轮进行，见 adaptive_multipath::note_rtt_sample/note_capacity_sample。
-        if !proxied && Instant::now() >= next_rtt_refresh {
+        if !proxied && post_poll_now >= next_rtt_refresh {
             if let Some(s) = std_for_rtt.as_ref() {
                 match get_tcp_rtt_and_min(s) {
                     Ok((rtt, min_rtt, total_retrans, cwnd, snd_mss)) => {
@@ -2377,7 +2378,7 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
                     }
                 }
             }
-            next_rtt_refresh = Instant::now() + Duration::from_millis(200);
+            next_rtt_refresh = post_poll_now + Duration::from_millis(200);
         }
 
         // A gap timeout can release a burst. Queue it while still holding the
