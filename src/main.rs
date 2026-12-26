@@ -30,6 +30,7 @@ pub mod mcp_oauth;
 pub mod mcp_server;
 pub mod hooks;
 pub mod net;
+pub mod netifd;
 pub mod peer_info;
 pub mod protocol;
 pub mod probe_scheduler;
@@ -733,13 +734,33 @@ fn validate_args(args: &Args) -> Result<(), String> {
         return Err(format!("min_enc {:?} requires encrypt=true", args.min_enc));
     }
     if args.mode == "client" {
-        // 直接构造 Args 的嵌入方/单元测试可能绕过 load_config_file；空值与 Go
-        // applyDefaults 一样按 self 处理，只有显式请求未实现的 netifd 才拒绝。
-        if !args.interface_manager.is_empty() && args.interface_manager != "self" {
+        // 空值按 self 处理；允许 self 与 netifd（OpenWrt netifd 协议托管）。
+        let im = if args.interface_manager.is_empty() {
+            "self"
+        } else {
+            args.interface_manager.as_str()
+        };
+        if im != "self" && im != "netifd" {
             return Err(format!(
-                "client.interface_manager {:?} is unsupported by tlsvpn-rs (want self)",
+                "invalid client.interface_manager {:?} (want self or netifd)",
                 args.interface_manager
             ));
+        }
+        if im == "netifd"
+            && (args.fwmark != 0
+                || !args.extra_routes.is_empty()
+                || !args.source_rules.is_empty())
+        {
+            return Err(
+                "client.interface_manager=netifd requires fwmark=0 and no extra_routes/source_rules; netifd must own OpenWrt routing"
+                    .into(),
+            );
+        }
+        if im == "netifd" && (!args.up.is_empty() || !args.down.is_empty()) {
+            return Err(
+                "client.interface_manager=netifd does not allow top-level up/down hooks; netifd owns OpenWrt interface lifecycle"
+                    .into(),
+            );
         }
         if args.conns < 1 {
             return Err("client conns must be >= 1".into());
@@ -1294,7 +1315,7 @@ mod tests {
     }
 
     #[test]
-    fn interface_manager_defaults_to_self_and_rejects_netifd() {
+    fn interface_manager_defaults_to_self_and_validates_netifd() {
         let mut without = serde_json::from_str::<serde_json::Value>(GO_CLIENT_CONFIG).unwrap();
         without["client"]
             .as_object_mut()
@@ -1310,16 +1331,31 @@ mod tests {
         let args = load_config_file(path.to_str().unwrap()).unwrap();
         assert_eq!(args.interface_manager, "self");
 
+        // Clean netifd config passes validation.
         let mut netifd = serde_json::from_str::<serde_json::Value>(GO_CLIENT_CONFIG).unwrap();
         netifd["client"]["interface_manager"] = serde_json::json!("netifd");
+        netifd["client"]["fwmark"] = serde_json::json!(0);
+        netifd["client"]["extra_routes"] = serde_json::json!([]);
+        netifd["client"]["source_rules"] = serde_json::json!([]);
+        netifd["up"] = serde_json::json!("");
+        netifd["down"] = serde_json::json!("");
         std::fs::write(&path, serde_json::to_vec(&netifd).unwrap()).unwrap();
         let args = load_config_file(path.to_str().unwrap()).unwrap();
+        assert!(validate_args(&args).is_ok(), "clean netifd config should validate");
+
+        // Conflicting fwmark / hooks are rejected under netifd.
+        let mut bad_mark = args.clone();
+        bad_mark.fwmark = 100;
+        assert!(validate_args(&bad_mark).unwrap_err().contains("fwmark=0"));
+
+        let mut bad_hook = args.clone();
+        bad_hook.up = "/bin/true".into();
+        assert!(validate_args(&bad_hook).unwrap_err().contains("up/down hooks"));
+
+        let mut bad_mode = args;
+        bad_mode.interface_manager = "bogus".into();
+        assert!(validate_args(&bad_mode).unwrap_err().contains("want self or netifd"));
         let _ = std::fs::remove_file(&path);
-        let err = validate_args(&args).unwrap_err();
-        assert!(
-            err.contains("unsupported by tlsvpn-rs"),
-            "unexpected error: {err}"
-        );
     }
 
     #[test]
