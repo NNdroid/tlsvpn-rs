@@ -283,7 +283,7 @@ pub struct EcmpDialResult {
     pub probe_rtt_us: u64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct PortEntry {
     port: u16,
     in_use: bool,
@@ -785,16 +785,17 @@ impl EcmpDialer {
         }
         let mut usable = 0usize;
         let mut needs_refresh = false;
-        for e in st.ports.values_mut() {
-            if !e.qualified {
-                continue;
-            }
-            if e.qualified_at
-                .map(|qa| now.saturating_duration_since(qa) >= hard)
-                .unwrap_or(false)
+        st.ports.retain(|_, e| {
+            if e.qualified
+                && e.qualified_at
+                    .map(|qa| now.saturating_duration_since(qa) >= hard)
+                    .unwrap_or(false)
             {
                 e.qualified = false;
-                continue;
+            }
+            if !e.qualified {
+                let cooling = e.cooldown_until.map(|until| now < until).unwrap_or(false);
+                return e.in_use || cooling;
             }
             usable += 1;
             if e.qualified_at
@@ -803,7 +804,8 @@ impl EcmpDialer {
             {
                 needs_refresh = true;
             }
-        }
+            true
+        });
         if usable < self.cfg.pool_size.max(1) as usize
             || needs_refresh
             || st.control_samples.is_empty()
@@ -1216,5 +1218,59 @@ mod tests {
         let parsed: EcmpConfig = serde_json::from_str(raw).unwrap();
         assert!(parsed.validate(4).is_ok());
         assert!(serde_json::from_str::<EcmpConfig>(r#"{"unknown_field": 1}"#).is_err());
+    }
+
+    #[test]
+    fn ecmp_prunes_expired_and_dead_port_entries() {
+        let mut cfg = EcmpConfig::default();
+        cfg.enabled = true;
+        cfg.mode = "hybrid".into();
+        cfg.pool_size = 4;
+        cfg.quality_ttl_min = 10;
+        cfg.cooldown_sec = 120;
+        let d = EcmpDialer::new(cfg, 0, false);
+        let t0 = Instant::now();
+        {
+            let mut map = d.targets.lock();
+            let st = map.entry("1.2.3.4:4000".into()).or_default();
+            // 1) Dead unqualified port (past cooldown, not in use) -> pruned.
+            st.ports.insert(40001, PortEntry {
+                cooldown_until: t0.checked_sub(Duration::from_secs(1)),
+                ..Default::default()
+            });
+            // 2) Expired qualified port (past hard_ttl, not in use, not cooling) -> pruned.
+            st.ports.insert(40002, PortEntry {
+                qualified: true,
+                qualified_at: t0.checked_sub(Duration::from_secs(11 * 60)),
+                cooldown_until: t0.checked_sub(Duration::from_secs(1)),
+                ..Default::default()
+            });
+            // 3) In-use port -> kept.
+            st.ports.insert(40003, PortEntry {
+                in_use: true,
+                ..Default::default()
+            });
+            // 4) Cooling port -> kept.
+            st.ports.insert(40004, PortEntry {
+                cooldown_until: Some(t0 + Duration::from_secs(30)),
+                ..Default::default()
+            });
+            // 5) Fresh qualified port -> kept.
+            st.ports.insert(40005, PortEntry {
+                qualified: true,
+                qualified_at: t0.checked_sub(Duration::from_secs(120)),
+                ..Default::default()
+            });
+        }
+
+        let _ = d.target_needs_probe("1.2.3.4:4000");
+
+        let map = d.targets.lock();
+        let st = map.get("1.2.3.4:4000").unwrap();
+        assert!(!st.ports.contains_key(&40001), "dead unqualified port 40001 must be pruned");
+        assert!(!st.ports.contains_key(&40002), "expired qualified port 40002 must be pruned");
+        assert!(st.ports.contains_key(&40003), "in-use port 40003 must be kept");
+        assert!(st.ports.contains_key(&40004), "cooling port 40004 must be kept");
+        assert!(st.ports.contains_key(&40005), "qualified port 40005 must be kept");
     }
 }
