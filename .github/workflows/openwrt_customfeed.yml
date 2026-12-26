@@ -1,0 +1,315 @@
+name: OpenWrt Custom Feed (Rust)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      openwrt_version:
+        description: OpenWrt release used to build the APK feed
+        required: true
+        default: '25.12.6'
+        type: string
+      publish:
+        description: Publish the generated repository to the openwrt-feed branch
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openwrt-rs-customfeed-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
+
+jobs:
+  contract:
+    name: Custom feed contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate scripts, LuCI i18n, and workflow contract
+        run: |
+          bash -n scripts/build_openwrt_apk.sh
+          bash -n scripts/build_openwrt_customfeed.sh
+          bash -n scripts/prepare_openwrt_feed_keys.sh
+          bash tests/test_openwrt_customfeed.sh
+
+  build-feed:
+    name: Feed (Rust) - ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    needs: contract
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86-64
+            target: x86
+            subtarget: '64'
+            rust_target: x86_64-unknown-linux-musl
+          - name: armsr-armv8
+            target: armsr
+            subtarget: armv8
+            rust_target: aarch64-unknown-linux-musl
+          - name: armsr-armv7
+            target: armsr
+            subtarget: armv7
+            rust_target: armv7-unknown-linux-musleabihf
+          - name: rockchip-armv8
+            target: rockchip
+            subtarget: armv8
+            rust_target: aarch64-unknown-linux-musl
+          - name: mediatek-filogic
+            target: mediatek
+            subtarget: filogic
+            rust_target: aarch64-unknown-linux-musl
+          - name: qualcommax-ipq50xx
+            target: qualcommax
+            subtarget: ipq50xx
+            rust_target: aarch64-unknown-linux-musl
+          - name: airoha-an7581
+            target: airoha
+            subtarget: an7581
+            rust_target: aarch64-unknown-linux-musl
+          - name: airoha-an7583
+            target: airoha
+            subtarget: an7583
+            rust_target: aarch64-unknown-linux-musl
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up pinned Rust toolchain (rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Install Zig and cargo-zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: zig,cargo-zigbuild
+
+      - name: Install OpenWrt SDK host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bison flex gawk gettext git libncurses-dev \
+            libssl-dev python3 rsync unzip zlib1g-dev file curl zstd
+
+      - name: Cross-compile tlsvpn-rs binary
+        run: |
+          cargo zigbuild --release --locked --target "${{ matrix.rust_target }}"
+          ls -lh "target/${{ matrix.rust_target }}/release/tlsvpn"
+
+      - name: Prepare feed signing material
+        id: signing
+        env:
+          OPENWRT_FEED_SIGNING_KEY_B64: ${{ github.event_name != 'pull_request' && secrets.OPENWRT_FEED_SIGNING_KEY_B64 || '' }}
+          OPENWRT_FEED_PUBLIC_KEY_B64: ${{ vars.OPENWRT_FEED_PUBLIC_KEY_B64 }}
+        run: |
+          set -Eeuo pipefail
+          key="$RUNNER_TEMP/tlsvpn-rs-openwrt-feed-key.pem"
+          public_key="$RUNNER_TEMP/tlsvpn-rs-openwrt-feed-public.pem"
+          echo "key_file=$key" >> "$GITHUB_OUTPUT"
+          echo "public_key_file=$public_key" >> "$GITHUB_OUTPUT"
+
+          if [[ -n "$OPENWRT_FEED_SIGNING_KEY_B64" ]]; then
+            [[ -n "$OPENWRT_FEED_PUBLIC_KEY_B64" ]] || {
+              echo 'OPENWRT_FEED_PUBLIC_KEY_B64 Actions Variable is required when the stable signing key is used.' >&2
+              exit 1
+            }
+            chmod +x scripts/prepare_openwrt_feed_keys.sh
+            scripts/prepare_openwrt_feed_keys.sh pair "$key" "$public_key"
+            echo 'stable=true' >> "$GITHUB_OUTPUT"
+          else
+            openssl ecparam -name prime256v1 -genkey -noout -out "$key"
+            openssl pkey -in "$key" -pubout > "$public_key"
+            echo 'stable=false' >> "$GITHUB_OUTPUT"
+            echo 'No production private key is available to this job; using an ephemeral CI-only key pair.'
+          fi
+          chmod 600 "$key"
+          chmod 644 "$public_key"
+
+      - name: Resolve package version
+        id: version
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            value="$GITHUB_REF_NAME"
+          else
+            value="$(git describe --tags --long --always 2>/dev/null || true)"
+          fi
+          if [[ -z "$value" ]]; then
+            value="$(git rev-parse --short HEAD)"
+          fi
+          printf 'value=%s\n' "$value" >> "$GITHUB_OUTPUT"
+
+      - name: Build signed custom feed
+        env:
+          OPENWRT_VERSION: ${{ inputs.openwrt_version || '25.12.6' }}
+          OPENWRT_TARGET: ${{ matrix.target }}
+          OPENWRT_SUBTARGET: ${{ matrix.subtarget }}
+          OPENWRT_FEED_OUTPUT_DIR: ${{ github.workspace }}/artifact-root
+          OPENWRT_FEED_SIGNING_KEY_FILE: ${{ steps.signing.outputs.key_file }}
+          OPENWRT_FEED_PUBLIC_KEY_FILE: ${{ steps.signing.outputs.public_key_file }}
+          TLSVPN_RS_PREBUILT_BIN: ${{ github.workspace }}/target/${{ matrix.rust_target }}/release/tlsvpn
+          TLSVPN_SOURCE_VERSION: ${{ github.sha }}
+          TLSVPN_PKG_VERSION: ${{ steps.version.outputs.value }}
+          JOBS: '2'
+        run: |
+          set -Eeuo pipefail
+          chmod +x scripts/build_openwrt_apk.sh scripts/build_openwrt_customfeed.sh
+          ./scripts/build_openwrt_customfeed.sh
+
+      - name: Verify repository payload
+        run: |
+          set -Eeuo pipefail
+          feed="$(find artifact-root/releases -type d -path "*/${{ matrix.target }}/${{ matrix.subtarget }}" | head -1)"
+          [[ -n "$feed" ]] || { echo "feed directory not found for ${{ matrix.target }}/${{ matrix.subtarget }}" >&2; exit 1; }
+          test -s "$feed/packages.adb"
+          test -s "$feed/index.json"
+          test -s "$feed/tlsvpn-rs-feed.pem"
+          test -s "$feed/SHA256SUMS"
+          test -s "$feed/feed-info.json"
+          find "$feed" -maxdepth 1 -name 'tlsvpn-rs-*.apk' -print -quit | grep -q .
+          (cd "$feed" && sha256sum -c SHA256SUMS)
+
+      - name: Upload custom feed payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-rs-customfeed-${{ matrix.name }}
+          path: artifact-root/**
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Remove signing material
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/tlsvpn-rs-openwrt-feed-key.pem"
+          rm -f "$RUNNER_TEMP/tlsvpn-rs-openwrt-feed-public.pem"
+
+  publish:
+    name: Publish openwrt-feed branch (Rust)
+    runs-on: ubuntu-latest
+    needs: build-feed
+    if: needs.build-feed.result == 'success' && github.event_name != 'pull_request'
+    permissions:
+      contents: write
+    concurrency:
+      group: openwrt-rs-feed-publish
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout workflow helpers
+        uses: actions/checkout@v4
+
+      - name: Decide whether to publish
+        id: gate
+        env:
+          STABLE_KEY_B64: ${{ secrets.OPENWRT_FEED_SIGNING_KEY_B64 }}
+          CONFIGURED_PUBLIC_KEY_B64: ${{ vars.OPENWRT_FEED_PUBLIC_KEY_B64 }}
+          MAIN_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          TAG_PUSH: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          MANUAL_PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish == true }}
+        run: |
+          set -Eeuo pipefail
+          requested=false
+          if [[ "$MAIN_PUSH" == 'true' || "$TAG_PUSH" == 'true' || "$MANUAL_PUBLISH" == 'true' ]]; then
+            requested=true
+          fi
+          if [[ "$requested" != 'true' ]]; then
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [[ -n "$STABLE_KEY_B64" ]] || { echo 'OPENWRT_FEED_SIGNING_KEY_B64 is required for publication.' >&2; exit 1; }
+          [[ -n "$CONFIGURED_PUBLIC_KEY_B64" ]] || { echo 'OPENWRT_FEED_PUBLIC_KEY_B64 is required for publication.' >&2; exit 1; }
+          echo 'enabled=true' >> "$GITHUB_OUTPUT"
+
+      - name: Download all feed payloads
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: openwrt-rs-customfeed-*
+          path: feed-dist
+          merge-multiple: true
+
+      - name: Verify configured public key across every target
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          OPENWRT_FEED_PUBLIC_KEY_B64: ${{ vars.OPENWRT_FEED_PUBLIC_KEY_B64 }}
+        run: |
+          set -Eeuo pipefail
+          expected="$RUNNER_TEMP/openwrt-rs-feed-public.pem"
+          chmod +x scripts/prepare_openwrt_feed_keys.sh
+          scripts/prepare_openwrt_feed_keys.sh public "$expected"
+          mapfile -t keys < <(find "feed-dist/releases" -type f -name tlsvpn-rs-feed.pem | sort)
+          [[ "${#keys[@]}" -eq 8 ]] || {
+            echo "expected 8 feed public keys, found ${#keys[@]}" >&2
+            exit 1
+          }
+          for key in "${keys[@]}"; do
+            cmp -s "$expected" "$key" || {
+              echo "feed public key differs from OPENWRT_FEED_PUBLIC_KEY_B64: $key" >&2
+              exit 1
+            }
+          done
+          cp "$expected" feed-dist/tlsvpn-rs-feed.pem
+
+      - name: Publish repository tree
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          remote="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          rm -rf publish-tree
+          mkdir publish-tree
+          cd publish-tree
+          git init -q
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          if git fetch -q --depth=1 "$remote" openwrt-feed; then
+            git checkout -q -B openwrt-feed FETCH_HEAD
+          else
+            git checkout -q --orphan openwrt-feed
+            git rm -rf . >/dev/null 2>&1 || true
+          fi
+
+          rm -rf releases
+          mkdir -p releases
+          rsync -a "$GITHUB_WORKSPACE/feed-dist/releases/" releases/
+          cp "$GITHUB_WORKSPACE/feed-dist/tlsvpn-rs-feed.pem" ./tlsvpn-rs-feed.pem
+          touch .nojekyll
+
+          cat > README.md <<EOF
+          # TLSVPN (Rust) OpenWrt APK feed
+
+          Coexists cleanly with Go \`tlsvpn\`: installs \`/usr/bin/tlsvpn-rs\`, netifd proto \`tlsvpn_rs\`, and LuCI package \`luci-proto-tlsvpn-rs\`.
+
+          \`\`\`sh
+          . /etc/openwrt_release
+          BASE="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/openwrt-feed/releases/\${DISTRIB_RELEASE}/\${DISTRIB_TARGET}"
+          mkdir -p /etc/apk/keys /etc/apk/repositories.d
+          wget -O /etc/apk/keys/tlsvpn-rs-feed.pem \\
+            https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/openwrt-feed/tlsvpn-rs-feed.pem
+          echo "\$BASE/packages.adb" > /etc/apk/repositories.d/tlsvpn-rs.list
+          apk update
+          apk add luci-proto-tlsvpn-rs luci-i18n-tlsvpn-rs-zh-cn
+          \`\`\`
+          EOF
+
+          git add -A
+          if git diff --cached --quiet; then
+            echo 'Feed branch is already up to date.'
+            exit 0
+          fi
+          git commit -q -m "feed: publish OpenWrt RS APK packages from ${GITHUB_SHA::12}"
+          git push -q "$remote" HEAD:openwrt-feed
+          echo "Published openwrt-feed."

@@ -511,6 +511,7 @@ pub struct Client {
     pub sequence_rekeying: AtomicBool,
     pub started_at: Instant,
     pub hooks: Arc<LifecycleHooks>,
+    pub netifd: Arc<crate::netifd::NetifdManager>,
     pub hook_config_path: String,
     pub fatal_error: Mutex<Option<String>>,
     pub network_setup: Mutex<()>,
@@ -1300,6 +1301,18 @@ pub fn start_client(args: &Args, config_path: &str, ctx: Arc<RuntimeCtx>) -> Res
         sequence_rekeying: AtomicBool::new(false),
         started_at: Instant::now(),
         hooks: Arc::new(LifecycleHooks::new(args.up.clone(), args.down.clone())),
+        netifd: if args.interface_manager == "netifd" {
+            let iface = std::env::var("TLSVPN_NETIFD_INTERFACE").unwrap_or_default();
+            if iface.trim().is_empty() {
+                return Err("client.interface_manager=netifd requires TLSVPN_NETIFD_INTERFACE from the netifd protocol handler".into());
+            }
+            if args.tap == "mem" {
+                return Err("client.interface_manager=netifd requires a real TAP device".into());
+            }
+            Arc::new(crate::netifd::NetifdManager::new(iface, args.tap.clone()))
+        } else {
+            Arc::new(crate::netifd::NetifdManager::disabled())
+        },
         hook_config_path: config_path.to_string(),
         fatal_error: Mutex::new(None),
         network_setup: Mutex::new(()),
@@ -1357,6 +1370,9 @@ pub fn start_client(args: &Args, config_path: &str, ctx: Arc<RuntimeCtx>) -> Res
         let _ = h.join();
     }
     on_exit_cleanup();
+    if let Err(e) = client.netifd.notify_down(&client.live_conns) {
+        warn!("netifd final link-down notification failed: {e}");
+    }
     let down_result = client.hooks.down();
     if let Some(fatal) = client.fatal_error.lock().take() {
         return match down_result {
@@ -2085,38 +2101,45 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
     let network_setup_guard = cl.network_setup.lock();
     let mut readiness_error: Option<String> = None;
     if cl.tap_name != "mem" {
-        #[cfg(target_os = "linux")]
-        if let Err(e) = setup_interface(cl, &resp.ipv4, &resp.ipv6) {
-            warn!("tunnel interface configuration failed: {e}");
-            readiness_error = Some(e);
-        }
-        // 规则与路由由本进程自管，用户不需要（也不应）再写一份 systemd drop-in：
-        // 两者并存时同一条 fwmark 规则会按 priority 竞争，结果取决于内核裁决顺序。
-        let pr_spec = PolicyRoutingSpec {
-            mark: cl.fwmark,
-            priority: cl.fwmark_priority,
-            tap_name: cl.tap_name.clone(),
-            gw_v4: resp.gw_v4.clone(),
-            gw_v6: resp.gw_v6.clone(),
-            extra_routes: cl.extra_routes.clone(),
-            source_rules: cl.source_rules.clone(),
-        };
-        match setup_policy_routing(&pr_spec) {
-            Ok(()) => {
-                *cl.pr_ok.lock() = true;
-                *cl.pr_err.lock() = String::new();
+        if cl.netifd.enabled() {
+            if let Err(e) = cl.netifd.notify_up(&resp.ipv4, &resp.ipv6, &resp.gw_v4, &resp.gw_v6) {
+                warn!("netifd link-up notification failed: {e}");
+                readiness_error = Some(e);
             }
-            Err(e) => {
-                // 上抛而不是吞掉：半装状态（有规则没路由）比明确报错更糟
-                warn!("policy routing: {e}");
-                *cl.pr_ok.lock() = false;
-                *cl.pr_err.lock() = e.clone();
-                if readiness_error.is_none() {
-                    readiness_error = Some(e);
+        } else {
+            #[cfg(target_os = "linux")]
+            if let Err(e) = setup_interface(cl, &resp.ipv4, &resp.ipv6) {
+                warn!("tunnel interface configuration failed: {e}");
+                readiness_error = Some(e);
+            }
+            // 规则与路由由本进程自管，用户不需要（也不应）再写一份 systemd drop-in：
+            // 两者并存时同一条 fwmark 规则会按 priority 竞争，结果取决于内核裁决顺序。
+            let pr_spec = PolicyRoutingSpec {
+                mark: cl.fwmark,
+                priority: cl.fwmark_priority,
+                tap_name: cl.tap_name.clone(),
+                gw_v4: resp.gw_v4.clone(),
+                gw_v6: resp.gw_v6.clone(),
+                extra_routes: cl.extra_routes.clone(),
+                source_rules: cl.source_rules.clone(),
+            };
+            match setup_policy_routing(&pr_spec) {
+                Ok(()) => {
+                    *cl.pr_ok.lock() = true;
+                    *cl.pr_err.lock() = String::new();
+                }
+                Err(e) => {
+                    // 上抛而不是吞掉：半装状态（有规则没路由）比明确报错更糟
+                    warn!("policy routing: {e}");
+                    *cl.pr_ok.lock() = false;
+                    *cl.pr_err.lock() = e.clone();
+                    if readiness_error.is_none() {
+                        readiness_error = Some(e);
+                    }
                 }
             }
+            let _ = CLEANUP_INFO.set(pr_spec);
         }
-        let _ = CLEANUP_INFO.set(pr_spec);
     }
 
     if cl.hooks.configured() {
@@ -2802,7 +2825,12 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
     if let Some(r) = cl.rtt_probe.lock().as_ref() {
         r.kick();
     }
-    cl.live_conns.fetch_sub(1, Ordering::Relaxed);
+    let prev_live = cl.live_conns.fetch_sub(1, Ordering::Relaxed);
+    if prev_live == 1 {
+        if let Err(e) = cl.netifd.notify_down(&cl.live_conns) {
+            warn!("netifd link-down notification failed: {e}");
+        }
+    }
     *ci.state.lock() = "retrying".into();
     linked_at.elapsed()
 }
