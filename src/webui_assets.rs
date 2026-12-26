@@ -14,7 +14,7 @@ fn index_html() -> &'static [u8] {
             include_str!("../webui/index.html")
                 .replace(
                     "</body>",
-                    "<script src=\"frame-visualizer.js\"></script>\n<script src=\"metric-corrections.js\"></script>\n<script src=\"sse.js\"></script>\n<script src=\"scheduler-settings.js\"></script>\n<script src=\"mcp-settings.js\"></script>\n<script src=\"mcp-examples.js\"></script>\n</body>",
+                    "<script src=\"frame-visualizer.js\"></script>\n<script src=\"metric-corrections.js\"></script>\n<script src=\"sse.js\"></script>\n<script src=\"scheduler-settings.js\"></script>\n<script src=\"ecmp-settings.js\"></script>\n<script src=\"mcp-settings.js\"></script>\n<script src=\"mcp-examples.js\"></script>\n</body>",
                 )
                 .into_bytes()
         })
@@ -45,6 +45,10 @@ pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
         )),
         "/scheduler-settings.js" => Some((
             include_bytes!("../webui/scheduler-settings.js"),
+            "application/javascript; charset=utf-8",
+        )),
+        "/ecmp-settings.js" => Some((
+            include_bytes!("../webui/ecmp-settings.js"),
             "application/javascript; charset=utf-8",
         )),
         "/mcp-settings.js" => Some((

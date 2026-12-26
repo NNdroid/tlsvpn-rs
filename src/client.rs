@@ -154,6 +154,11 @@ pub struct ConnInfo {
     pub remote: Mutex<String>,
     pub state: Mutex<String>,
     pub last_error: Mutex<String>,
+    pub local_addr: Mutex<String>,
+    pub ecmp_source: Mutex<String>,
+    pub ecmp_probe_rtt_us: AtomicU64,
+    pub ecmp_src_port: AtomicU32,
+    pub redial_gen: AtomicU64,
     pub rtt_cache: Mutex<Arc<AtomicU32>>,
     pub tx_bytes: AtomicU64,
     pub rx_bytes: AtomicU64,
@@ -181,6 +186,11 @@ impl ConnInfo {
             remote: Mutex::new(String::new()),
             state: Mutex::new("connecting".into()),
             last_error: Mutex::new(String::new()),
+            local_addr: Mutex::new(String::new()),
+            ecmp_source: Mutex::new(String::new()),
+            ecmp_probe_rtt_us: AtomicU64::new(0),
+            ecmp_src_port: AtomicU32::new(0),
+            redial_gen: AtomicU64::new(0),
             rtt_cache: Mutex::new(Arc::new(AtomicU32::new(50000))),
             tx_bytes: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
@@ -208,6 +218,9 @@ impl ConnInfo {
             "conn_id": self.conn_id.lock().clone(),
             "target": self.target,
             "remote": self.remote.lock().clone(),
+            "local_addr": self.local_addr.lock().clone(),
+            "ecmp_source": self.ecmp_source.lock().clone(),
+            "ecmp_probe_rtt_us": self.ecmp_probe_rtt_us.load(Ordering::Relaxed),
             "state": self.state.lock().clone(),
             "last_error": self.last_error.lock().clone(),
             "rtt_ms": self.rtt_cache.lock().load(Ordering::Relaxed) / 1000,
@@ -470,6 +483,7 @@ pub struct Client {
     pub config: Arc<ClientConfig>,
     pub conn_infos: Arc<Vec<Arc<ConnInfo>>>,
     pub socks5: Option<Arc<Socks5Proxy>>,
+    pub ecmp: Arc<crate::ecmp_dialer::EcmpDialer>,
     // 跨路径方向性 RTT 探针调度器（每客户端一个）。
     pub rtt_probe: Mutex<Option<Arc<crate::probe_scheduler::RttProbeScheduler>>>,
     // probe_min_half_rtt_us 配置值：物理锚定下界（µs），探针调度器每次重算读取。
@@ -691,6 +705,11 @@ impl WebStatsProvider for Client {
             "reorder": {"gap_events": reorder.gap_events, "timeout_flushes": reorder.timeout_flushes, "skipped_frames": reorder.skipped_frames},
             "mem": {"heap_alloc_mb": rss_mb(), "sys_mb": rss_mb(), "num_goroutine": thread_count()},
             "conns": conns,
+            "ecmp": if self.ecmp.cfg.enabled {
+                serde_json::to_value(self.ecmp.snapshot()).unwrap_or(serde_json::Value::Null)
+            } else {
+                serde_json::Value::Null
+            },
             "fec_mode": fec_status,
             "enc_algo": enc,
             "negotiate": negotiate,
@@ -1252,6 +1271,13 @@ pub fn start_client(args: &Args, config_path: &str, ctx: Arc<RuntimeCtx>) -> Res
         config: config.clone(),
         conn_infos,
         socks5: socks5.clone(),
+        ecmp: {
+            let d = crate::ecmp_dialer::EcmpDialer::new(args.ecmp.clone(), args.fwmark, socks5.is_some());
+            if args.ecmp.enabled && socks5.is_some() {
+                warn!("[ECMP] SOCKS5 proxy is enabled; source-port ECMP dialing is automatically bypassed");
+            }
+            d
+        },
         rtt_probe: Mutex::new(Some(rtt_probe)),
         probe_min_half_rtt_us: probe_min_half,
         tx_bytes: AtomicU64::new(0),
@@ -1287,6 +1313,7 @@ pub fn start_client(args: &Args, config_path: &str, ctx: Arc<RuntimeCtx>) -> Res
     // 0x07 active-paths 广播器（客户端上行调度器活跃槽位）：与 Go 一致，每 500ms
     // 周期广播，进程退出时随客户端消亡。
     start_client_peer_active_broadcaster(&client);
+    start_ecmp_workers(&client);
 
     if !args.web.is_empty() {
         match args.web_bind.as_str() {
@@ -1395,10 +1422,119 @@ fn build_tls_config(args: &Args) -> Arc<ClientConfig> {
     Arc::new(config)
 }
 
+fn start_ecmp_workers(cl: &Arc<Client>) {
+    if !cl.ecmp.active() {
+        return;
+    }
+    if cl.ecmp.cfg.mode != crate::ecmp_dialer::ECMP_MODE_RACE {
+        let cl_bg = cl.clone();
+        std::thread::spawn(move || {
+            let interval = Duration::from_millis(cl_bg.ecmp.cfg.probe_interval_ms.max(50) as u64);
+            let active_probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let max_conc = cl_bg.ecmp.cfg.max_concurrency.max(1) as usize;
+            while !EXIT.load(Ordering::Relaxed) {
+                for target in &cl_bg.targets {
+                    if let Some(is_control) = cl_bg.ecmp.target_needs_probe(target) {
+                        let cur = active_probes.load(Ordering::Relaxed);
+                        if cur < max_conc
+                            && active_probes
+                                .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed)
+                                .is_ok()
+                        {
+                            let d = cl_bg.ecmp.clone();
+                            let t = target.clone();
+                            let ap = active_probes.clone();
+                            std::thread::spawn(move || {
+                                let _ = d.probe_once(&t, is_control);
+                                ap.fetch_sub(1, Ordering::Relaxed);
+                            });
+                        }
+                    }
+                }
+                std::thread::sleep(interval);
+            }
+        });
+    }
+    if cl.ecmp.cfg.auto_redial {
+        let cl_mon = cl.clone();
+        std::thread::spawn(move || {
+            let mut degraded_since = std::collections::HashMap::new();
+            let mut last_redial_at: Option<Instant> = None;
+            while !EXIT.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_secs(2));
+                if EXIT.load(Ordering::Relaxed) || !cl_mon.ecmp.active() {
+                    continue;
+                }
+                let now = Instant::now();
+                let now_sec = (now_unix_ms() / 1000).max(0) as u64;
+                let mut health = Vec::with_capacity(cl_mon.conn_infos.len());
+                for (idx, ci) in cl_mon.conn_infos.iter().enumerate() {
+                    let up = ci.state.lock().as_str() == "up";
+                    let rtt_us = ci.rtt_cache.lock().load(Ordering::Relaxed) as u64;
+                    let linked_at = ci.linked_at.load(Ordering::Relaxed);
+                    let age_sec = if linked_at > 0 && now_sec >= linked_at as u64 {
+                        now_sec - linked_at as u64
+                    } else {
+                        0
+                    };
+                    let sp = ci.ecmp_src_port.load(Ordering::Relaxed) as u16;
+                    if up && rtt_us > 0 && sp > 0 {
+                        cl_mon.ecmp.renew(&ci.target, sp, rtt_us);
+                    }
+                    health.push(crate::ecmp_dialer::EcmpConnHealth {
+                        index: idx,
+                        target: ci.target.clone(),
+                        rtt_us,
+                        age_sec,
+                        up,
+                        src_port: sp,
+                    });
+                }
+                if let Some(idx) = cl_mon.ecmp.pick_auto_redial_slot(
+                    &health,
+                    &mut degraded_since,
+                    last_redial_at,
+                    now,
+                ) {
+                    if let Some(ci) = cl_mon.conn_infos.get(idx) {
+                        last_redial_at = Some(now);
+                        degraded_since.remove(&idx);
+                        ci.redial_gen.fetch_add(1, Ordering::SeqCst);
+                        cl_mon.ecmp.record_auto_redial();
+                        info!(
+                            "[ECMP] Auto-redialing degraded conn {} (target={}, old_port={})",
+                            idx,
+                            ci.target,
+                            ci.ecmp_src_port.load(Ordering::Relaxed)
+                        );
+                    }
+                }
+            }
+        });
+    }
+}
+
+struct EcmpPortGuard {
+    dialer: Arc<crate::ecmp_dialer::EcmpDialer>,
+    target: String,
+    src_port: u16,
+    handshake_ok: bool,
+}
+
+impl Drop for EcmpPortGuard {
+    fn drop(&mut self) {
+        if self.src_port > 0 {
+            self.dialer
+                .release(&self.target, self.src_port, !self.handshake_ok);
+        }
+    }
+}
+
 /// 单条物理连接的完整生命周期（对齐 Go dialAndServe）
 fn conn_loop(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) {
     let mut attempt: u32 = 0;
     let mut seen_generation = cl.force_generation.load(Ordering::Acquire);
+    let mut seen_redial_gen = ci.redial_gen.load(Ordering::Acquire);
     loop {
         if EXIT.load(Ordering::Relaxed) {
             return;
@@ -1407,10 +1543,19 @@ fn conn_loop(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) {
             seen_generation = cl.force_generation.load(Ordering::Acquire);
             attempt = 0; // 面板触发强制重连：立即重拨
         }
+        if ci.redial_gen.load(Ordering::Acquire) != seen_redial_gen {
+            seen_redial_gen = ci.redial_gen.load(Ordering::Acquire);
+            attempt = 0;
+        }
         cl.reconnects.fetch_add(1, Ordering::Relaxed);
         ci.retries.fetch_add(1, Ordering::Relaxed);
 
         let linked = dial_and_serve(cl, conn_index, ci);
+        if ci.redial_gen.load(Ordering::Acquire) != seen_redial_gen {
+            seen_redial_gen = ci.redial_gen.load(Ordering::Acquire);
+            attempt = 0;
+            continue; // auto_redial 主动换端口：跳过退避立即重拨
+        }
 
         // 长连接断开后以短间隔立即重试（对齐 Go reconnectBackoffReset）
         if linked >= RECONNECT_BACKOFF_RESET {
@@ -1444,6 +1589,12 @@ fn conn_loop(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) {
             let generation = cl.force_generation.load(Ordering::Acquire);
             if generation != seen_generation {
                 seen_generation = generation;
+                attempt = 0;
+                break;
+            }
+            let rgen = ci.redial_gen.load(Ordering::Acquire);
+            if rgen != seen_redial_gen {
+                seen_redial_gen = rgen;
                 attempt = 0;
                 break;
             }
@@ -1495,6 +1646,7 @@ fn dial_with_mark_host(target: &str, _mark: i32) -> std::io::Result<std::net::Tc
 /// 可读事件即时唤醒保证下行延迟）。
 fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Duration {
     let reconnect_generation = cl.force_generation.load(Ordering::Acquire);
+    let seen_redial_gen = ci.redial_gen.load(Ordering::Acquire);
     let linked_at = Instant::now();
     let target = cl.targets[conn_index % cl.targets.len()].clone();
 
@@ -1507,12 +1659,49 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
         info!("[Conn {}] Initiating connection...", conn_index);
     }
 
-    let raw = match dial_target(cl, &target) {
-        Ok(s) => s,
-        Err(e) => {
-            *ci.state.lock() = "retrying".into();
-            *ci.last_error.lock() = e.to_string();
-            return Duration::ZERO;
+    let mut _ecmp_guard: Option<EcmpPortGuard> = None;
+    let raw = if cl.ecmp.active() {
+        match cl.ecmp.dial(&target) {
+            Ok(res) => {
+                *ci.local_addr.lock() = res.local_addr;
+                *ci.ecmp_source.lock() = res.source.into();
+                ci.ecmp_probe_rtt_us.store(res.probe_rtt_us, Ordering::Relaxed);
+                ci.ecmp_src_port.store(res.src_port as u32, Ordering::Relaxed);
+                _ecmp_guard = Some(EcmpPortGuard {
+                    dialer: cl.ecmp.clone(),
+                    target: target.clone(),
+                    src_port: res.src_port,
+                    handshake_ok: false,
+                });
+                let s = res.stream;
+                let _ = s.set_read_timeout(None);
+                let _ = s.set_write_timeout(None);
+                let _ = s.set_nodelay(true);
+                apply_tcp_keepalive(&s);
+                s
+            }
+            Err(e) => {
+                *ci.state.lock() = "retrying".into();
+                *ci.last_error.lock() = e.to_string();
+                return Duration::ZERO;
+            }
+        }
+    } else {
+        match dial_target(cl, &target) {
+            Ok(s) => {
+                if let Ok(la) = s.local_addr() {
+                    *ci.local_addr.lock() = la.to_string();
+                    ci.ecmp_src_port.store(la.port() as u32, Ordering::Relaxed);
+                }
+                *ci.ecmp_source.lock() = "off".into();
+                ci.ecmp_probe_rtt_us.store(0, Ordering::Relaxed);
+                s
+            }
+            Err(e) => {
+                *ci.state.lock() = "retrying".into();
+                *ci.last_error.lock() = e.to_string();
+                return Duration::ZERO;
+            }
         }
     };
     *ci.remote.lock() = raw.peer_addr().map(|a| a.to_string()).unwrap_or_default();
@@ -2001,6 +2190,9 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
     ci.linked_at.store(now_unix_ms() / 1000, Ordering::Relaxed);
     *ci.state.lock() = "up".into();
     *ci.last_error.lock() = String::new();
+    if let Some(g) = _ecmp_guard.as_mut() {
+        g.handshake_ok = true;
+    }
 
     // 8. 主事件循环：读事件 → 解帧处理；拉取端口通道 → 成帧发送；保活。
     // TLS/TLSVPN 握手已完成后才允许 TCP_CORK 参与数据面。
@@ -2056,6 +2248,10 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
         }
         if cl.force_generation.load(Ordering::Acquire) != reconnect_generation {
             close_reason = "forced reconnect generation changed".into();
+            break;
+        }
+        if ci.redial_gen.load(Ordering::Acquire) != seen_redial_gen {
+            close_reason = "ecmp auto-redial requested".into();
             break;
         }
 
