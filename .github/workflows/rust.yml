@@ -199,9 +199,14 @@ jobs:
   # not actually have — the server then died before binding its port and the
   # job failed with an unexplained "server did not start". Point runs-on at
   # a privileged self-hosted runner to execute the checks for real.
-  net-perf:
+  # Option B parallel fan-out: build the Rust and Go binaries once in
+  # `net-perf-build`, then run the core 4-pair release gate (`net-perf`),
+  # RX/recycling sweeps, dataplane candidate ABBA, crypto-provider A/B, and
+  # diagnostic CPU/alloc profiling in parallel. Every single check still runs
+  # on every PR, with explicit timeout-minutes guards and ~3x lower wall clock.
+  net-perf-build:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 25
     steps:
     - uses: actions/checkout@v4
 
@@ -231,7 +236,6 @@ jobs:
 
     - name: Record the Go commit this run builds
       run: |
-        # Prefer the matching Go branch for paired pull requests; otherwise validate against Go main.
         git -C go-impl log -1 --format='go-impl @ %h (%s)'
         cat <<'EOF'
         If the Go build below fails on tlsvpn source, the break is in NNdroid/tlsvpn,
@@ -245,6 +249,35 @@ jobs:
 
     - name: Build Go binary (Go repo's own scripts/build.sh)
       run: (cd go-impl && bash scripts/build.sh)
+
+    - name: Upload shared real-TAP binaries
+      uses: actions/upload-artifact@v4
+      with:
+        name: net-perf-bins
+        retention-days: 1
+        path: |
+          dist/tlsvpn
+          go-impl/bin/tlsvpn_linux_amd64
+
+  net-perf:
+    needs: net-perf-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: 'stable'
+
+    - name: Download shared real-TAP binaries
+      uses: actions/download-artifact@v4
+      with:
+        name: net-perf-bins
+
+    - name: Ensure executable bits
+      run: chmod +x dist/tlsvpn go-impl/bin/tlsvpn_linux_amd64
 
     - name: rs_srv <- rs_cli (ping / traceroute / throughput)
       id: netperf_rs_rs
@@ -276,9 +309,6 @@ jobs:
         FLAVOR_SRV=go FLAVOR_CLI=rs
         bash scripts/netperf_retry.sh bash scripts/net_perf_test.sh
 
-    # Runner control: neither endpoint contains Rust. This gives each run a
-    # same-machine reference for hosted-runner CPU/network scheduling noise,
-    # so Rust A/B results are not judged only by absolute Mbps.
     - name: go_srv <- go_cli (runner control)
       id: netperf_go_go
       continue-on-error: true
@@ -301,10 +331,6 @@ jobs:
         test "${{ steps.netperf_go_rs.outcome }}" = success
         test "${{ steps.netperf_go_go.outcome }}" = success
 
-    # The 4-path matrix is the release gate. If Go -> Rust fails, collect a
-    # connection-count control at 1/2/4 paths with short throughput samples.
-    # This distinguishes a single-path interoperability defect from a
-    # multipath ordering/scheduling regression without masking the gate above.
     - name: Diagnose Go client to Rust server by connection count
       if: ${{ !cancelled() && steps.netperf_rs_go.outcome != 'success' }}
       continue-on-error: true
@@ -317,8 +343,6 @@ jobs:
             FLAVOR_SRV=rs FLAVOR_CLI=go PERF_CONNS="$conns" IPERF_SECONDS=1 \
             timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh || true
         done
-        # Repeat the anomalous 2-path case to separate a deterministic
-        # connection-count defect from one-off TAP/ARP startup timing.
         for attempt in 2 3 4; do
           echo "=== repeated diagnostic Go -> Rust PERF_CONNS=2 attempt=$attempt ==="
           sudo -E env \
@@ -328,10 +352,6 @@ jobs:
             timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh || true
         done
 
-    # Build the opt-in Go RX instrumentation from the matching protocol-v7
-    # PR head, separate from the release-gating Go binary. The pinned revision
-    # must stay protocol-compatible with this Rust PR or diagnostics fail before
-    # reaching the receive path being investigated.
     - name: Checkout pinned Go RX diagnostic source
       if: ${{ !cancelled() && steps.netperf_rs_go.outcome != 'success' }}
       uses: actions/checkout@v4
@@ -354,9 +374,6 @@ jobs:
             timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh || true
         done
 
-    # Mirror the Go-client -> Rust-server diagnostics for the reverse direction.
-    # The failing matrix group is Go server <- Rust client; keep the 4-path gate
-    # strict and collect 1/2/4-path controls plus repeated 4-path samples.
     - name: Diagnose Rust client to Go server by connection count
       if: ${{ !cancelled() && steps.netperf_go_rs.outcome != 'success' }}
       continue-on-error: true
@@ -369,7 +386,23 @@ jobs:
           echo "=== repeated diagnostic Rust -> Go PERF_CONNS=4 attempt=$attempt ==="
           sudo -E env BIN_SRV="${{ github.workspace }}/go-impl/bin/tlsvpn_linux_amd64" BIN_CLI="${{ github.workspace }}/dist/tlsvpn" FLAVOR_SRV=go FLAVOR_CLI=rs PERF_CONNS=4 IPERF_SECONDS=1 timeout --signal=TERM --kill-after=10s "${NETPERF_CASE_TIMEOUT:-120s}" bash scripts/net_perf_test.sh || true
         done
-    - name: Single-path RX real-TAP before/after batch sweep
+
+  net-perf-rx-matrix:
+    needs: net-perf-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Download shared real-TAP binaries
+      uses: actions/download-artifact@v4
+      with:
+        name: net-perf-bins
+
+    - name: Ensure executable bits
+      run: chmod +x dist/tlsvpn go-impl/bin/tlsvpn_linux_amd64
+
+    - name: Run RX batch matrix and TAP recycling ABBA
       run: |
         sudo -E env RS_BIN="${{ github.workspace }}/dist/tlsvpn" \
           GO_BIN="${{ github.workspace }}/go-impl/bin/tlsvpn_linux_amd64" \
@@ -377,9 +410,88 @@ jobs:
         sudo -E env RS_BIN="${{ github.workspace }}/dist/tlsvpn" \
           GO_BIN="${{ github.workspace }}/go-impl/bin/tlsvpn_linux_amd64" \
           bash scripts/tap_recycle_perf.sh
+
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: rx-real-tap-matrix
+        path: perf-results/rx-real-tap/
+
+  net-perf-candidates:
+    needs: net-perf-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Download shared real-TAP binaries
+      uses: actions/download-artifact@v4
+      with:
+        name: net-perf-bins
+
+    - name: Ensure executable bits
+      run: chmod +x dist/tlsvpn go-impl/bin/tlsvpn_linux_amd64
+
+    - name: Run dataplane candidate ABBA sweep (crypto A/B split into sibling job)
+      run: |
         sudo -E env RS_BIN="${{ github.workspace }}/dist/tlsvpn" \
           GO_BIN="${{ github.workspace }}/go-impl/bin/tlsvpn_linux_amd64" \
+          SKIP_CRYPTO_AB=1 \
           bash scripts/dataplane_candidates.sh
+
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: rx-real-tap-candidates
+        path: perf-results/rx-real-tap/
+
+  net-perf-crypto-ab:
+    needs: net-perf-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Rust
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Download shared real-TAP binaries
+      uses: actions/download-artifact@v4
+      with:
+        name: net-perf-bins
+
+    - name: Ensure executable bits
+      run: chmod +x dist/tlsvpn go-impl/bin/tlsvpn_linux_amd64
+
+    - name: Run TLS crypto provider A/B (ring vs aws-lc-rs)
+      run: |
+        sudo -E env GO_BIN="${{ github.workspace }}/go-impl/bin/tlsvpn_linux_amd64" \
+          RX_PERF_OUTPUT="${{ github.workspace }}/perf-results/rx-real-tap" \
+          bash scripts/crypto_backend_ab.sh
+
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: rx-real-tap-crypto-ab
+        path: perf-results/rx-real-tap/
+
+  net-perf-profile:
+    needs: net-perf-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Rust
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Download shared real-TAP binaries
+      uses: actions/download-artifact@v4
+      with:
+        name: net-perf-bins
+
+    - name: Ensure executable bits
+      run: chmod +x dist/tlsvpn go-impl/bin/tlsvpn_linux_amd64
 
     - name: Profile real-TAP CPU and allocation events (diagnostic binary)
       env:
@@ -395,8 +507,6 @@ jobs:
         git archive "$baseline" | tar -x -C .zcode/profile-baseline
         export CARGO_TARGET_DIR="$PWD/target/profile"
         sudo apt-get install -y linux-tools-common linux-tools-generic || true
-        # Earlier real-TAP stages run under sudo and leave this result tree
-        # root-owned. Profiling logs are tee\x27d by the unprivileged runner.
         sudo mkdir -p perf-results/rx-real-tap
         sudo chown -R "$(id -u):$(id -g)" perf-results/rx-real-tap
         run_profile_case() {
@@ -423,8 +533,6 @@ jobs:
           PERF_OMIT_ROUTING_ALGO=1 \
           PERF_PROFILE_DIR="$PWD/perf-results/rx-real-tap/profile-baseline" PERF_PROFILE_CPU=0 TLSVPN_ALLOC_PROFILE=1 \
           bash scripts/net_perf_test.sh
-        # CPU stacks come from an uninstrumented binary: allocation counters
-        # introduce cache-line traffic and must not become apparent hotspots.
         cargo build --release
         for enabled in 0 1; do
           run_profile_case "cpu-$enabled" sudo -E env \
@@ -449,5 +557,5 @@ jobs:
     - uses: actions/upload-artifact@v4
       if: always()
       with:
-        name: rx-real-tap-benchmark
+        name: rx-real-tap-profile
         path: perf-results/rx-real-tap/

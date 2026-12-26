@@ -112,8 +112,10 @@ done
 # Compare rustls' outer TLS crypto provider without changing the production
 # manifest: the helper builds ring/aws-lc variants from this exact source tree,
 # restores Cargo.toml/Cargo.lock, then runs same-runner B/A/A/B Real-TAP cases.
-GO_BIN="$GO_BIN" RX_PERF_OUTPUT="${RX_PERF_OUTPUT:-perf-results/rx-real-tap}" \
-  bash scripts/crypto_backend_ab.sh
+if [[ "${SKIP_CRYPTO_AB:-0}" != "1" ]]; then
+  GO_BIN="$GO_BIN" RX_PERF_OUTPUT="${RX_PERF_OUTPUT:-perf-results/rx-real-tap}" \
+    bash scripts/crypto_backend_ab.sh
+fi
 
 trial=0
 for enabled in 0 1 1 0; do
