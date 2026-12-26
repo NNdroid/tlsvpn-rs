@@ -225,7 +225,7 @@ pub struct ClientSession {
     // conn_registry 将客户端声明的连接下标映射到对应 Backend。
     pub rtt_probe: Mutex<Option<Arc<crate::probe_scheduler::RttProbeScheduler>>>,
     pub conn_registry: Mutex<std::collections::HashMap<usize, Arc<Backend>>>,
-    pub probe_min_half_rtt_us: u64,
+    pub probe_min_half_rtt_us: Arc<AtomicU64>,
     // 0x07 active-paths 广播器只启动一次（会话首个连接创建时），后续连接复用
     // 同一广播线程（对齐 Go AsyncPort.startPeerActiveBroadcaster 的一次性启动）。
     pub peer_active_bcast: std::sync::OnceLock<()>,
@@ -481,17 +481,17 @@ pub struct ServerCore {
     // 会让它多付 N/K 冗余开销而不自知（见 handle_handshake 的拒连闸）。
     pub fec_group_min: i64,
     pub fec_group_max: i64,
-    // 选路算法（对齐 Go routingAlgo；会话端口构造时按此初始化，热更经 set_routing_algo）。
-    pub routing_algo: String,
-    // probe_min_half_rtt_us 配置值：探针物理锚定下界（µs），会话构造时传给探针调度器。
-    pub probe_min_half_rtt_us: u64,
-    // FEC parity 分发策略（对齐 Go fec_strategy）+ near 窗口（ms），会话端口构造时设置。
-    pub fec_strategy: String,
-    pub fec_near_window_ms: i64,
-    // 健康罚时单位值（µs）与资格门准入窗口（ms），会话端口构造时设置（对齐 Go
-    // SetSchedHealthPenaltyUs/SetSchedEnvelopeMs）。
-    pub sched_health_penalty_us: i64,
-    pub sched_envelope_ms: i64,
+    // 选路算法（对齐 Go routingAlgo；会话端口构造时按此初始化，热更经 apply_hot_config）。
+    pub routing_algo: RwLock<String>,
+    // probe_min_half_rtt_us 配置值：探针物理锚定下界（µs），支持热更。
+    pub probe_min_half_rtt_us: AtomicU64,
+    // FEC parity 分发策略（对齐 Go fec_strategy）+ near 窗口（ms），支持热更。
+    pub fec_strategy: RwLock<String>,
+    pub fec_near_window_ms: std::sync::atomic::AtomicI64,
+    // 健康罚时单位值（µs）与资格门准入窗口（ms），支持热更。
+    pub sched_health_penalty_us: std::sync::atomic::AtomicI64,
+    pub sched_envelope_ms: std::sync::atomic::AtomicI64,
+    pub tap_port: std::sync::OnceLock<Arc<AsyncPort>>,
     // 本机 TLS 证书叶子证书 DER 的 SHA-256 指纹（hex，空=未加载）。对齐 Go
     // serverCertSHA256；server_conns 快照的 cert_sha256 展示本机证书供用户锁定。
     pub server_cert_sha256: String,
@@ -959,6 +959,53 @@ impl WebStatsProvider for ServerCore {
             _ => Err("Unknown action".into()),
         }
     }
+
+    fn apply_hot_config(&self, cfg: &crate::Args) -> &'static [&'static str] {
+        *self.routing_algo.write() = cfg.routing_algo.clone();
+        *self.fec_strategy.write() = cfg.fec_strategy.clone();
+        self.fec_near_window_ms
+            .store(cfg.fec_near_window_ms, Ordering::Relaxed);
+        self.sched_health_penalty_us
+            .store(cfg.sched_health_penalty_us, Ordering::Relaxed);
+        self.sched_envelope_ms
+            .store(cfg.sched_envelope_ms, Ordering::Relaxed);
+        let probe_min = cfg.probe_min_half_rtt_us.max(0) as u64;
+        self.probe_min_half_rtt_us
+            .store(probe_min, Ordering::Relaxed);
+        if let Some(tap_port) = self.tap_port.get() {
+            tap_port.set_routing_algo(&cfg.routing_algo);
+            tap_port.set_fec_strategy(&cfg.fec_strategy, cfg.fec_near_window_ms);
+            tap_port.set_sched_health_penalty_us(cfg.sched_health_penalty_us);
+            tap_port.set_sched_envelope_ms(cfg.sched_envelope_ms);
+        }
+        let sessions: Vec<_> = self.sessions.read().values().cloned().collect();
+        for s in sessions {
+            s.port.set_routing_algo(&cfg.routing_algo);
+            s.port
+                .set_fec_strategy(&cfg.fec_strategy, cfg.fec_near_window_ms);
+            s.port
+                .set_sched_health_penalty_us(cfg.sched_health_penalty_us);
+            s.port.set_sched_envelope_ms(cfg.sched_envelope_ms);
+            s.probe_min_half_rtt_us.store(probe_min, Ordering::Relaxed);
+        }
+        info!(
+            "[WebUI] Server hot-applied routing_algo={} fec_strategy={} fec_near_window_ms={} sched_envelope_ms={} sched_health_penalty_us={} probe_min_half_rtt_us={}",
+            cfg.routing_algo,
+            cfg.fec_strategy,
+            cfg.fec_near_window_ms,
+            cfg.sched_envelope_ms,
+            cfg.sched_health_penalty_us,
+            cfg.probe_min_half_rtt_us
+        );
+        &[
+            "routing_algo",
+            "fec_strategy",
+            "fec_near_window_ms",
+            "sched_health_penalty_us",
+            "sched_envelope_ms",
+            "probe_min_half_rtt_us",
+        ]
+    }
 }
 
 // ======================= TLS 材料 =======================
@@ -1112,12 +1159,13 @@ pub fn start_server(args: &Args, config_path: &str, ctx: Arc<RuntimeCtx>) -> Res
         gw_v6: gw_v6.clone(),
         v4_mask_bits,
         v6_mask_bits,
-        routing_algo: args.routing_algo.clone(),
-        probe_min_half_rtt_us: args.probe_min_half_rtt_us.max(0) as u64,
-        fec_strategy: args.fec_strategy.clone(),
-        fec_near_window_ms: args.fec_near_window_ms,
-        sched_health_penalty_us: args.sched_health_penalty_us,
-        sched_envelope_ms: args.sched_envelope_ms,
+        routing_algo: RwLock::new(args.routing_algo.clone()),
+        probe_min_half_rtt_us: AtomicU64::new(args.probe_min_half_rtt_us.max(0) as u64),
+        fec_strategy: RwLock::new(args.fec_strategy.clone()),
+        fec_near_window_ms: std::sync::atomic::AtomicI64::new(args.fec_near_window_ms),
+        sched_health_penalty_us: std::sync::atomic::AtomicI64::new(args.sched_health_penalty_us),
+        sched_envelope_ms: std::sync::atomic::AtomicI64::new(args.sched_envelope_ms),
+        tap_port: std::sync::OnceLock::new(),
         server_cert_sha256: server_cert_sha256_from_path(if !args.cert.is_empty() {
             &args.cert
         } else {
@@ -1208,6 +1256,7 @@ pub fn start_server(args: &Args, config_path: &str, ctx: Arc<RuntimeCtx>) -> Res
         conn_index: std::sync::atomic::AtomicUsize::new(usize::MAX),
         peer_active_at: std::sync::atomic::AtomicU64::new(0),
     }));
+    let _ = core.tap_port.set(tap_port.clone());
     vswitch.add_port(TAP_PORT_ID.to_string(), tap_port);
     let core_for_tap = core.clone();
     std::thread::spawn(move || {
@@ -2948,11 +2997,14 @@ fn handle_handshake(
             stat.enc_algo.store(enc_algo, Ordering::Relaxed);
 
             let port = Arc::new(AsyncPort::new(client_id.clone()));
-            port.set_routing_algo(&core.routing_algo);
-            port.set_fec_strategy(&core.fec_strategy, core.fec_near_window_ms);
+            port.set_routing_algo(&core.routing_algo.read());
+            port.set_fec_strategy(
+                &core.fec_strategy.read(),
+                core.fec_near_window_ms.load(Ordering::Relaxed),
+            );
             // 健康罚时与资格门窗口（对齐 Go handleConnection 的 per-session port 设置）。
-            port.set_sched_health_penalty_us(core.sched_health_penalty_us);
-            port.set_sched_envelope_ms(core.sched_envelope_ms);
+            port.set_sched_health_penalty_us(core.sched_health_penalty_us.load(Ordering::Relaxed));
+            port.set_sched_envelope_ms(core.sched_envelope_ms.load(Ordering::Relaxed));
             if crate::net::port_dispatch_enabled() {
                 // 会话端口的下行分发同样移交 dispatch 线程（seq/成批/选路按批摊薄）。
                 AsyncPort::enable_dispatch(&port);
@@ -3064,7 +3116,9 @@ fn handle_handshake(
                 brutal_error: Mutex::new(String::new()),
                 rtt_probe: Mutex::new(None),
                 conn_registry: Mutex::new(std::collections::HashMap::new()),
-                probe_min_half_rtt_us: core.probe_min_half_rtt_us,
+                probe_min_half_rtt_us: Arc::new(AtomicU64::new(
+                    core.probe_min_half_rtt_us.load(Ordering::Relaxed),
+                )),
                 peer_active_bcast: std::sync::OnceLock::new(),
             });
             sess.stat.active_conns.store(1, Ordering::Release);
@@ -3151,7 +3205,10 @@ fn handle_handshake(
                         v
                     }
                 }),
-                Box::new(move || s.probe_min_half_rtt_us),
+                Box::new({
+                    let p = s.probe_min_half_rtt_us.clone();
+                    move || p.load(Ordering::Relaxed)
+                }),
             );
             *c_sess.rtt_probe.lock() = Some(rtt);
         }
