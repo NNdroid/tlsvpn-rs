@@ -486,8 +486,8 @@ pub struct Client {
     pub ecmp: Arc<crate::ecmp_dialer::EcmpDialer>,
     // 跨路径方向性 RTT 探针调度器（每客户端一个）。
     pub rtt_probe: Mutex<Option<Arc<crate::probe_scheduler::RttProbeScheduler>>>,
-    // probe_min_half_rtt_us 配置值：物理锚定下界（µs），探针调度器每次重算读取。
-    pub probe_min_half_rtt_us: u64,
+    // probe_min_half_rtt_us 配置值：物理锚定下界（µs），探针调度器每次重算读取（支持热更）。
+    pub probe_min_half_rtt_us: Arc<AtomicU64>,
     // 面板统计
     pub tx_bytes: AtomicU64,
     pub rx_bytes: AtomicU64,
@@ -832,6 +832,34 @@ impl WebStatsProvider for Client {
             "gc" => Ok(()),
             _ => Err("Unknown action".into()),
         }
+    }
+
+    fn apply_hot_config(&self, cfg: &crate::Args) -> &'static [&'static str] {
+        self.tx_port.set_routing_algo(&cfg.routing_algo);
+        self.tx_port
+            .set_fec_strategy(&cfg.fec_strategy, cfg.fec_near_window_ms);
+        self.tx_port
+            .set_sched_health_penalty_us(cfg.sched_health_penalty_us);
+        self.tx_port.set_sched_envelope_ms(cfg.sched_envelope_ms);
+        self.probe_min_half_rtt_us
+            .store(cfg.probe_min_half_rtt_us.max(0) as u64, Ordering::Relaxed);
+        info!(
+            "[WebUI] Client hot-applied routing_algo={} fec_strategy={} fec_near_window_ms={} sched_envelope_ms={} sched_health_penalty_us={} probe_min_half_rtt_us={}",
+            cfg.routing_algo,
+            cfg.fec_strategy,
+            cfg.fec_near_window_ms,
+            cfg.sched_envelope_ms,
+            cfg.sched_health_penalty_us,
+            cfg.probe_min_half_rtt_us
+        );
+        &[
+            "routing_algo",
+            "fec_strategy",
+            "fec_near_window_ms",
+            "sched_health_penalty_us",
+            "sched_envelope_ms",
+            "probe_min_half_rtt_us",
+        ]
     }
 }
 
@@ -1188,8 +1216,9 @@ pub fn start_client(args: &Args, config_path: &str, ctx: Arc<RuntimeCtx>) -> Res
 
     // 跨路径探针调度器（每客户端一个）。resolve/active 闭包捕获 conn_infos 的 Arc
     // 克隆：resolver 按 index 查当前 Backend，active 按 index 升序列存活连接。
-    // minHalfRefUS 读配置值（加载期一次，非热更），对齐 Go probe_min_half_rtt_us。
-    let probe_min_half = args.probe_min_half_rtt_us.max(0) as u64;
+    // minHalfRefUS 读共享原子值，热更后下一轮探针收敛即生效（对齐 Go probe_min_half_rtt_us）。
+    let probe_min_half = Arc::new(AtomicU64::new(args.probe_min_half_rtt_us.max(0) as u64));
+    let probe_min_half_for_sched = probe_min_half.clone();
     let rtt_probe = crate::probe_scheduler::RttProbeScheduler::new(
         Box::new({
             let ci = conn_infos.clone();
@@ -1212,7 +1241,7 @@ pub fn start_client(args: &Args, config_path: &str, ctx: Arc<RuntimeCtx>) -> Res
                     .collect()
             }
         }),
-        Box::new(move || probe_min_half),
+        Box::new(move || probe_min_half_for_sched.load(Ordering::Relaxed)),
     );
 
 

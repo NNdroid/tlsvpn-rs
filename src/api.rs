@@ -840,6 +840,11 @@ pub trait WebStatsProvider: Send + Sync {
         level: &str,
         ttl_minutes: i64,
     ) -> Result<(), String>;
+    /// Hot-apply runtime-adjustable config fields without tearing down tunnels.
+    /// Returns the config field paths that take effect immediately.
+    fn apply_hot_config(&self, _cfg: &crate::Args) -> &'static [&'static str] {
+        &[]
+    }
 }
 
 fn http_header(name: &str, value: &str) -> Header {
@@ -1660,6 +1665,12 @@ fn serve_listener(
                     // 现有连接。log_level/pad_mode 是可热更项，apply 时下发。
                     let mut needs_restart = Vec::new();
                     let hot_fields = ["log_level", "pad_mode", "traffic_days", "traffic_file"];
+                    let applied_hot = if apply {
+                        provider.apply_hot_config(&validated)
+                    } else {
+                        &[]
+                    };
+                    let is_hot = |f: &str| hot_fields.contains(&f) || applied_hot.contains(&f);
                     if apply {
                         let changed = diff_paths(&old, &merged);
                         for field in &changed {
@@ -1672,7 +1683,7 @@ fn serve_listener(
                                     let _ =
                                         provider.control("pad_mode", "", &validated.pad_mode, 0);
                                 }
-                                f if hot_fields.contains(&f) => {}
+                                f if is_hot(f) => {}
                                 _ => needs_restart.push(field.clone()),
                             }
                         }
@@ -1682,7 +1693,7 @@ fn serve_listener(
                     // 为基准）：即使仅保存（不热应用），用户也必须知道哪些字段要
                     // 重启才能生效，否则面板提示"已保存"却无任何"需重启生效"提示。
                     for field in diff_paths(&ctx.web.boot_config(), &merged) {
-                        if !hot_fields.contains(&field.as_str())
+                        if !is_hot(field.as_str())
                             && !needs_restart.contains(&field)
                         {
                             needs_restart.push(field);
@@ -2298,5 +2309,156 @@ mod tests {
             wait_http(&a2, Duration::from_secs(5)),
             "保留的地址应继续服务"
         );
+    }
+
+    #[test]
+    fn save_apply_hot_applies_scheduler_fields_and_reports_non_hot_restart() {
+        struct HotStubProvider {
+            applied: Mutex<Option<(String, String, i64, i64, i64, i64)>>,
+        }
+        impl WebStatsProvider for HotStubProvider {
+            fn stats_json(&self) -> serde_json::Value {
+                json!({"mode":"client"})
+            }
+            fn metrics_text(&self) -> String {
+                String::new()
+            }
+            fn control(&self, _a: &str, _c: &str, _l: &str, _t: i64) -> Result<(), String> {
+                Ok(())
+            }
+            fn apply_hot_config(&self, cfg: &crate::Args) -> &'static [&'static str] {
+                *self.applied.lock() = Some((
+                    cfg.routing_algo.clone(),
+                    cfg.fec_strategy.clone(),
+                    cfg.fec_near_window_ms,
+                    cfg.sched_health_penalty_us,
+                    cfg.sched_envelope_ms,
+                    cfg.probe_min_half_rtt_us,
+                ));
+                &[
+                    "routing_algo",
+                    "fec_strategy",
+                    "fec_near_window_ms",
+                    "sched_health_penalty_us",
+                    "sched_envelope_ms",
+                    "probe_min_half_rtt_us",
+                ]
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tlsvpn_rs_save_apply_{}_{}",
+            std::process::id(),
+            free_port()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let base_cfg = json!({
+            "mode": "client",
+            "addr": "127.0.0.1:4000",
+            "psk": "test-secret-key",
+            "encrypt": true,
+            "enc_algo": "gcm256",
+            "tap": "mem",
+            "routing_algo": "auto",
+            "fec_strategy": "auto",
+            "fec_near_window_ms": 10,
+            "sched_health_penalty_us": 2000,
+            "sched_envelope_ms": 20,
+            "probe_min_half_rtt_us": 1000,
+            "client": {
+                "conns": 1,
+                "ecmp": { "enabled": false, "mode": "hybrid" }
+            }
+        });
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&base_cfg).unwrap()).unwrap();
+
+        let web = crate::web_parity::WebParityState::new(
+            cfg_path.to_string_lossy().as_ref(),
+        );
+        let ctx = Arc::new(RuntimeCtx {
+            web,
+            ..RuntimeCtx::default()
+        });
+        let provider = Arc::new(HotStubProvider {
+            applied: Mutex::new(None),
+        });
+        let addr = format!("127.0.0.1:{}", free_port());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let stop_task = stop.clone();
+        let addr_task = addr.clone();
+        let provider_task = provider.clone();
+        let handle = std::thread::spawn(move || {
+            serve_listener(
+                addr_task,
+                String::new(),
+                String::new(),
+                String::new(),
+                provider_task,
+                ctx,
+                Some(tx),
+                stop_task,
+            );
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false));
+        assert!(wait_http(&addr, Duration::from_secs(5)));
+
+        let mut next_cfg = base_cfg.clone();
+        next_cfg["routing_algo"] = json!("latency_strict");
+        next_cfg["fec_strategy"] = json!("near");
+        next_cfg["fec_near_window_ms"] = json!(25);
+        next_cfg["sched_health_penalty_us"] = json!(500);
+        next_cfg["sched_envelope_ms"] = json!(40);
+        next_cfg["probe_min_half_rtt_us"] = json!(2500);
+        next_cfg["client"]["ecmp"]["enabled"] = json!(true);
+        let body = serde_json::to_string(&json!({
+            "action": "save_apply",
+            "config": next_cfg,
+        }))
+        .unwrap();
+
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(&addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(
+            s,
+            "POST /api/control HTTP/1.1\r\nHost: {addr}\r\nX-Requested-With: tlsvpn\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        let json_start = resp.find("\r\n\r\n").map(|i| i + 4).unwrap_or(0);
+        let parsed: serde_json::Value = serde_json::from_str(&resp[json_start..]).unwrap();
+        assert_eq!(parsed["status"], "ok", "unexpected response: {resp}");
+        let nr: Vec<String> = parsed["needs_restart"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        for hot in [
+            "routing_algo",
+            "fec_strategy",
+            "fec_near_window_ms",
+            "sched_health_penalty_us",
+            "sched_envelope_ms",
+            "probe_min_half_rtt_us",
+        ] {
+            assert!(!nr.iter().any(|f| f == hot), "hot field {hot} must not require restart: {nr:?}");
+        }
+        assert!(
+            nr.iter().any(|f| f == "client.ecmp.enabled"),
+            "non-hot field client.ecmp.enabled must require restart: {nr:?}"
+        );
+        assert_eq!(
+            *provider.applied.lock(),
+            Some(("latency_strict".into(), "near".into(), 25, 500, 40, 2500))
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
