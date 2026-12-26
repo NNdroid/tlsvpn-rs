@@ -903,7 +903,14 @@ fn start_client_peer_active_broadcaster(cl: &Arc<Client>) {
                     guard.as_ref().cloned()
                 };
                 if let Some(tx) = tx {
-                    let _ = tx.try_send(crate::protocol::append_active_paths_frame(bitmap));
+                    if tx
+                        .try_send(crate::protocol::append_active_paths_frame(bitmap))
+                        .is_ok()
+                    {
+                        if let Some(n) = &b.notify {
+                            n.wake();
+                        }
+                    }
                 }
             }
         });

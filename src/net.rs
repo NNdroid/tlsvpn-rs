@@ -1528,10 +1528,18 @@ impl crate::probe_scheduler::ProbeTarget for Backend {
 
     #[inline]
     fn push_probe(&self, payload: Vec<u8>) -> bool {
-        match self.probe_ch.lock().as_ref() {
+        let ok = match self.probe_ch.lock().as_ref() {
             Some(tx) => tx.try_send(payload).is_ok(),
             None => false,
+        };
+        if ok {
+            // Wake the owning mio event loop immediately so idle backends do not
+            // trap RTT/measurement probes in probe_ch until unrelated data arrives.
+            if let Some(n) = &self.notify {
+                n.wake();
+            }
         }
+        ok
     }
 
     #[inline]
@@ -4837,5 +4845,36 @@ mod tests {
         assert!(clean_policy_routing_cmds(&s).is_empty());
         assert_eq!(PolicyRoutingSpec::default().priority_label(), "auto");
         assert_eq!(policy_spec().priority_label(), "1000");
+    }
+
+    #[test]
+    fn push_probe_wakes_owning_notify_poller() {
+        use crate::probe_scheduler::ProbeTarget;
+
+        let poll = mio::Poll::new().unwrap();
+        let waker = Arc::new(mio::Waker::new(poll.registry(), mio::Token(99)).unwrap());
+        let dirty = Arc::new(ArrayQueue::new(4));
+        let token = mio::Token(7);
+        let notify = Arc::new(BackendNotify::new(waker, dirty.clone(), token));
+        let (tx, _rx) = crossbeam_channel::bounded(1);
+        let (probe_tx, probe_rx) = crossbeam_channel::bounded(4);
+        let backend = Backend {
+            fec_fence_gen: AtomicU64::new(0),
+            ch: tx,
+            owned_batches: None,
+            conn_id: Arc::new(Mutex::new("test-conn".into())),
+            rtt_cache: Arc::new(AtomicU32::new(0)),
+            notify: Some(notify.clone()),
+            scheduler: Arc::new(SchedulerBackendState::default()),
+            probe_ch: Mutex::new(Some(probe_tx)),
+            conn_index: AtomicUsize::new(0),
+            peer_active_at: AtomicU64::new(0),
+        };
+
+        assert!(!notify.pending());
+        assert!(backend.push_probe(vec![1, 2, 3]));
+        assert!(notify.pending(), "push_probe must wake idle backend poller");
+        assert_eq!(dirty.pop(), Some(token));
+        assert_eq!(probe_rx.try_recv().unwrap(), vec![1, 2, 3]);
     }
 }

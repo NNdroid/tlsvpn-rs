@@ -1713,8 +1713,13 @@ fn worker_loop(
                 .and_then(|b| b.notify.as_ref())
                 .map(|n| n.pending())
                 .unwrap_or(false);
+            let probe_pending = sess
+                .probe_rx
+                .as_ref()
+                .map(|rx| !rx.is_empty())
+                .unwrap_or(false);
             let mut close = false;
-            if wake_pending || sess.tx_leftover || sess.tls.wants_write()
+            if wake_pending || probe_pending || sess.tx_leftover || sess.tls.wants_write()
                 || sess.write_stalled.is_some()
             {
                 flush_outbound(sess, &mut close);
@@ -2613,7 +2618,14 @@ fn start_server_peer_active_broadcaster(c_sess: Arc<ClientSession>) {
                     guard.as_ref().cloned()
                 };
                 if let Some(tx) = tx {
-                    let _ = tx.try_send(crate::protocol::append_active_paths_frame(bitmap));
+                    if tx
+                        .try_send(crate::protocol::append_active_paths_frame(bitmap))
+                        .is_ok()
+                    {
+                        if let Some(n) = &b.notify {
+                            n.wake();
+                        }
+                    }
                 }
             }
         });
