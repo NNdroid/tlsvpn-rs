@@ -488,6 +488,9 @@ pub struct Client {
     pub rtt_probe: Mutex<Option<Arc<crate::probe_scheduler::RttProbeScheduler>>>,
     // probe_min_half_rtt_us 配置值：物理锚定下界（µs），探针调度器每次重算读取（支持热更）。
     pub probe_min_half_rtt_us: Arc<AtomicU64>,
+    // Opt-in calibrated absolute one-way delay (0x0A/0x0B).
+    pub clock_sync: bool,
+    pub clock_max_error_us: u32,
     // 面板统计
     pub tx_bytes: AtomicU64,
     pub rx_bytes: AtomicU64,
@@ -1310,6 +1313,8 @@ pub fn start_client(args: &Args, config_path: &str, ctx: Arc<RuntimeCtx>) -> Res
         },
         rtt_probe: Mutex::new(Some(rtt_probe)),
         probe_min_half_rtt_us: probe_min_half,
+        clock_sync: args.clock_sync,
+        clock_max_error_us: args.clock_max_error_us as u32,
         tx_bytes: AtomicU64::new(0),
         rx_bytes: AtomicU64::new(0),
         tx_packets: AtomicU64::new(0),
@@ -1873,6 +1878,8 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
         },
         // v7 使用配对单调时钟测量帧；不再请求旧四时间戳时钟偏移探针。
         rtt_probe: true,
+        abs_owd: cl.clock_sync,
+        abs_owd_max_error_us: cl.clock_max_error_us,
         brutal_groups: true,
         brutal_total_tx: cl.brutal_up,
         brutal_total_rx: cl.brutal_down,
@@ -1918,6 +1925,14 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
     if resp.rtt_probe {
         if let Some(r) = cl.rtt_probe.lock().as_ref() {
             r.enable();
+        }
+    }
+    if resp.abs_owd && cl.clock_sync {
+        if let Some(r) = cl.rtt_probe.lock().as_ref() {
+            r.enable_abs_owd(crate::abs_owd::effective_abs_owd_max_err_us(
+                cl.clock_max_error_us,
+                resp.abs_owd_max_error_us,
+            ));
         }
     }
     // TLS + TLSVPN 握手都已完成，现在才启用 Brutal。优先采用服务端裁剪后的
@@ -2505,6 +2520,25 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
                                 release_frame_vec(data);
                                 continue;
                             }
+                            // 0x0A/0x0B calibrated abs_owd: fail-closed unless negotiated on this session.
+                            if seq == 0 && crate::abs_owd::is_abs_owd_frame(&data) {
+                                let claimed = {
+                                    if let Some(r) = cl.rtt_probe.lock().as_ref() {
+                                        if r.abs_owd_enabled() {
+                                            r.on_abs_owd_frame(&data, conn_index);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if claimed {
+                                    release_frame_vec(data);
+                                    continue;
+                                }
+                            }
 
                             // 0x07 active-paths 前置拦截：本槽位被对端调度器选中则
                             // 刷新对端活跃时刻。与探针同属旁路信号，不参与 FEC 门控
@@ -2713,6 +2747,18 @@ fn dial_and_serve(cl: &Arc<Client>, conn_index: usize, ci: &Arc<ConnInfo>) -> Du
                     crate::measurement_probe::patch_measurement_send_ts_at(&mut send_buf, start, crate::rtt_probe::monotonic_ns());
                 } else if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_REPLY {
                     crate::measurement_probe::patch_measurement_reply_ts_at(&mut send_buf, start, crate::rtt_probe::monotonic_ns());
+                } else if kind == crate::protocol::CONTROL_KIND_ABS_OWD_PROBE {
+                    let wall_ns = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or(0);
+                    crate::abs_owd::patch_abs_owd_send_wall_ts_at(&mut send_buf, start, wall_ns);
+                } else if kind == crate::protocol::CONTROL_KIND_ABS_OWD_REPLY {
+                    let wall_ns = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or(0);
+                    crate::abs_owd::patch_abs_owd_reply_wall_ts_at(&mut send_buf, start, wall_ns);
                 }
             }
             let w_start = Instant::now();

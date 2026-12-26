@@ -20,6 +20,8 @@ pub const CONTROL_KIND_CLOCK_REPLY: u8 = 0x06;
 pub const CONTROL_KIND_ACTIVE_PATHS: u8 = 0x07;
 pub const CONTROL_KIND_MEASUREMENT_PROBE: u8 = 0x08;
 pub const CONTROL_KIND_MEASUREMENT_REPLY: u8 = 0x09;
+pub const CONTROL_KIND_ABS_OWD_PROBE: u8 = 0x0A;
+pub const CONTROL_KIND_ABS_OWD_REPLY: u8 = 0x0B;
 
 // 0x07 帧载荷长度：[1B kind][2B connIndex 位图(BE)]。位图 16 位覆盖
 // maxConnectionsPerIP=16 的全部合法槽位。
@@ -109,7 +111,9 @@ pub fn control_kind(payload: &[u8]) -> Result<u8, String> {
         | CONTROL_KIND_FEC_MODE
         | CONTROL_KIND_ACTIVE_PATHS
         | CONTROL_KIND_MEASUREMENT_PROBE
-        | CONTROL_KIND_MEASUREMENT_REPLY => Ok(kind),
+        | CONTROL_KIND_MEASUREMENT_REPLY
+        | CONTROL_KIND_ABS_OWD_PROBE
+        | CONTROL_KIND_ABS_OWD_REPLY => Ok(kind),
         _ => Err(format!("unsupported protocol-v3 control kind 0x{kind:02x}")),
     }
 }
@@ -375,6 +379,8 @@ mod tests {
         assert_eq!(control_kind(&[CONTROL_KIND_ACTIVE_PATHS]).unwrap(), 0x07);
         assert_eq!(control_kind(&[CONTROL_KIND_MEASUREMENT_PROBE]).unwrap(), 0x08);
         assert_eq!(control_kind(&[CONTROL_KIND_MEASUREMENT_REPLY]).unwrap(), 0x09);
+        assert_eq!(control_kind(&[CONTROL_KIND_ABS_OWD_PROBE]).unwrap(), 0x0A);
+        assert_eq!(control_kind(&[CONTROL_KIND_ABS_OWD_REPLY]).unwrap(), 0x0B);
         assert!(control_kind(&[CONTROL_KIND_RTT_PROBE]).is_err());
         assert!(control_kind(&[CONTROL_KIND_RTT_REPLY]).is_err());
         assert!(control_kind(&[CONTROL_KIND_CLOCK_PROBE]).is_err());
