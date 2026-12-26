@@ -359,6 +359,7 @@ impl RttProbeScheduler {
         if active.len() < 2 {
             // 少于 2 条连接时无跨路径可言，仅需 ref 基线（若存在）以维持锚定。
             if active.len() == 1 {
+                state.ref_conn = active[0];
                 self.emit_probe(state, active[0], active[0]);
             }
             state.active = active;
@@ -987,6 +988,86 @@ mod tests {
         assert!(!fwd.contains_key(&0));
         // ret_1 样本数不足 → 不发布。
         assert!(!ret.contains_key(&1));
+    }
+
+    #[test]
+    fn single_nonzero_conn_sets_ref_conn_and_publishes_one_way() {
+        struct StubTarget {
+            state: crate::adaptive_multipath::SchedulerBackendState,
+        }
+        impl ProbeTarget for StubTarget {
+            fn scheduler_state(&self) -> &crate::adaptive_multipath::SchedulerBackendState {
+                &self.state
+            }
+            fn push_probe(&self, _payload: Vec<u8>) -> bool {
+                true
+            }
+            fn publish_one_way(
+                &self,
+                fwd: Option<(u64, u64)>,
+                ret: Option<(u64, u64)>,
+                _ret_congest_us: Option<i64>,
+                _updated_ms: u64,
+            ) {
+                if let Some((rank, display)) = fwd {
+                    self.state.fwd_rank_us.store(rank, Ordering::Relaxed);
+                    self.state.fwd_one_way_us.store(display, Ordering::Relaxed);
+                }
+                if let Some((rank, display)) = ret {
+                    self.state.ret_rank_us.store(rank, Ordering::Relaxed);
+                    self.state.ret_one_way_us.store(display, Ordering::Relaxed);
+                }
+            }
+            fn note_probe_timeout(&self) {}
+            fn note_probe_reply(&self) {}
+        }
+
+        let target = Arc::new(StubTarget {
+            state: crate::adaptive_multipath::SchedulerBackendState::default(),
+        });
+        let target_clone = target.clone();
+        let sched = RttProbeScheduler {
+            resolve: Box::new(move |idx| {
+                if idx == 3 {
+                    Some(target_clone.clone() as Arc<dyn ProbeTarget>)
+                } else {
+                    None
+                }
+            }),
+            active_conns: Box::new(|| vec![3]),
+            min_half_ref_us: Box::new(|| 1000),
+            enabled: AtomicBool::new(true),
+            kick_tx: bounded(1).0,
+            replies_tx: bounded(1).0,
+            stop_tx: bounded(1).0,
+        };
+        let mut state = RttState {
+            epoch: 1,
+            inbound_seq: DirectionalSequenceTracker::default(),
+            return_seq: DirectionalSequenceTracker::default(),
+            inbound_variation: HashMap::new(),
+            forward_variation: HashMap::new(),
+            reverse_variation: HashMap::new(),
+            pending: HashMap::new(),
+            decay: HashMap::new(),
+            last_decay: HashMap::new(),
+            recent: HashMap::new(),
+            recent_dev: HashMap::new(),
+            recent_n: HashMap::new(),
+            last_target: HashMap::new(),
+            nonce: 0,
+            rotate: 0,
+            burst: 0,
+            ref_conn: 0,
+            active: Vec::new(),
+        };
+
+        sched.issue_round(&mut state);
+        assert_eq!(state.ref_conn, 3);
+        state.decay.insert((3, 3), 4_000_000);
+        sched.recompute_all(&mut state);
+        assert_eq!(target.state.fwd_one_way_us.load(Ordering::Relaxed), 2000);
+        assert_eq!(target.state.ret_one_way_us.load(Ordering::Relaxed), 2000);
     }
 
 }
