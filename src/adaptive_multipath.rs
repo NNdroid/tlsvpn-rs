@@ -204,6 +204,8 @@ pub struct SchedulerBackendState {
     pub probe_reply_enqueue_rejects: AtomicU64,
     // 最近一次探针重算的 Unix 毫秒时刻（对齐 Go probeUpdatedAt；0=未收敛）。
     pub probe_updated_at: AtomicU64,
+    // Calibrated absolute one-way delay state (opt-in 0x0A/0x0B).
+    pub abs_owd: crate::abs_owd::AbsOwdState,
     // oneWayMode：0=roundtrip 兼容（等价 rtt/2）、1=fwd（本端 egress）、2=ret。
     // 对齐 Go client.go 的 oneWayMode* 常量；egress 方向两端均为 fwd。
     pub one_way_mode: AtomicI32,
@@ -301,6 +303,7 @@ impl Default for SchedulerBackendState {
             probe_request_enqueue_rejects: AtomicU64::new(0),
             probe_reply_enqueue_rejects: AtomicU64::new(0),
             probe_updated_at: AtomicU64::new(0),
+            abs_owd: crate::abs_owd::AbsOwdState::default(),
             one_way_mode: AtomicI32::new(crate::routing_policy::ONE_WAY_MODE_FWD),
             ret_congest_us: AtomicI64::new(0),
             retrans_delta: AtomicU32::new(0),
@@ -536,6 +539,11 @@ impl SchedulerBackendState {
         // 容量权重只在明确测得时填充，未测得路径不显示伪 0（对齐 Go
         // deliver_rate_mbps 的 omitempty 语义）。
         let deliver_rate = self.deliver_rate_bytes_per_sec.load(Ordering::Relaxed);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let (abs_avail, abs_state, abs_fwd, abs_ret, abs_unc) = self.abs_owd.snapshot(now_ms);
         SchedulerSnapshot {
             queued_bytes: self.queued_bytes.load(Ordering::Relaxed),
             rate_mbps: self.rate_bytes_per_sec.load(Ordering::Relaxed) as f64 * 8.0 / 1_000_000.0,
@@ -581,8 +589,11 @@ impl SchedulerBackendState {
             retrans_delta: self.retrans_delta.load(Ordering::Relaxed),
             ret_congest_us: self.ret_congest_us.load(Ordering::Relaxed),
             probe_at_ms: self.probe_updated_at.load(Ordering::Relaxed),
-            absolute_one_way_delay_available: false,
-            clock_calibration_state: "unavailable".to_string(),
+            abs_fwd_oneway_us: abs_fwd,
+            abs_ret_oneway_us: abs_ret,
+            abs_oneway_uncertainty_us: abs_unc,
+            absolute_one_way_delay_available: abs_avail,
+            clock_calibration_state: abs_state.to_string(),
         }
     }
 
@@ -685,6 +696,12 @@ pub struct SchedulerSnapshot {
     pub ret_congest_us: i64,
     #[serde(skip_serializing_if = "is_zero")]
     pub probe_at_ms: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub abs_fwd_oneway_us: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub abs_ret_oneway_us: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub abs_oneway_uncertainty_us: u64,
     pub absolute_one_way_delay_available: bool,
     pub clock_calibration_state: String,
 }

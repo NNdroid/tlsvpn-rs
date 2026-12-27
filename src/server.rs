@@ -485,6 +485,9 @@ pub struct ServerCore {
     pub routing_algo: RwLock<String>,
     // probe_min_half_rtt_us 配置值：探针物理锚定下界（µs），支持热更。
     pub probe_min_half_rtt_us: AtomicU64,
+    // Opt-in calibrated absolute one-way delay (0x0A/0x0B).
+    pub clock_sync: bool,
+    pub clock_max_error_us: u32,
     // FEC parity 分发策略（对齐 Go fec_strategy）+ near 窗口（ms），支持热更。
     pub fec_strategy: RwLock<String>,
     pub fec_near_window_ms: std::sync::atomic::AtomicI64,
@@ -1161,6 +1164,8 @@ pub fn start_server(args: &Args, config_path: &str, ctx: Arc<RuntimeCtx>) -> Res
         v6_mask_bits,
         routing_algo: RwLock::new(args.routing_algo.clone()),
         probe_min_half_rtt_us: AtomicU64::new(args.probe_min_half_rtt_us.max(0) as u64),
+        clock_sync: args.clock_sync,
+        clock_max_error_us: args.clock_max_error_us as u32,
         fec_strategy: RwLock::new(args.fec_strategy.clone()),
         fec_near_window_ms: std::sync::atomic::AtomicI64::new(args.fec_near_window_ms),
         sched_health_penalty_us: std::sync::atomic::AtomicI64::new(args.sched_health_penalty_us),
@@ -2053,6 +2058,27 @@ fn process_plain_frames(
                         release_frame_vec(data);
                         continue;
                     }
+                    // 0x0A/0x0B calibrated abs_owd: fail-closed unless negotiated on this session.
+                    if seq == 0 && crate::abs_owd::is_abs_owd_frame(&data) {
+                        let claimed = if let Some(c_sess) = &sess.client_session {
+                            if let Some(r) = c_sess.rtt_probe.lock().as_ref() {
+                                if r.abs_owd_enabled() {
+                                    r.on_abs_owd_frame(&data, sess.conn_index);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if claimed {
+                            release_frame_vec(data);
+                            continue;
+                        }
+                    }
 
                     // 0x07 active-paths 前置拦截：客户端上行调度器选中槽位的位图，
                     // 按本端 conn_registry 的槽位编号刷新各自的对端活跃时刻。与探针
@@ -2379,6 +2405,18 @@ fn flush_outbound(sess: &mut MioSession, close: &mut bool) {
                 crate::measurement_probe::patch_measurement_send_ts_at(&mut sess.send_buf, start, crate::rtt_probe::monotonic_ns());
             } else if kind == crate::protocol::CONTROL_KIND_MEASUREMENT_REPLY {
                 crate::measurement_probe::patch_measurement_reply_ts_at(&mut sess.send_buf, start, crate::rtt_probe::monotonic_ns());
+            } else if kind == crate::protocol::CONTROL_KIND_ABS_OWD_PROBE {
+                let wall_ns = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                crate::abs_owd::patch_abs_owd_send_wall_ts_at(&mut sess.send_buf, start, wall_ns);
+            } else if kind == crate::protocol::CONTROL_KIND_ABS_OWD_REPLY {
+                let wall_ns = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                crate::abs_owd::patch_abs_owd_reply_wall_ts_at(&mut sess.send_buf, start, wall_ns);
             }
         }
         let w_start = Instant::now();
@@ -3219,6 +3257,14 @@ fn handle_handshake(
                 r.kick();
             }
         }
+        if req.abs_owd && core.clock_sync {
+            if let Some(r) = c_sess.rtt_probe.lock().as_ref() {
+                r.enable_abs_owd(crate::abs_owd::effective_abs_owd_max_err_us(
+                    req.abs_owd_max_error_us,
+                    core.clock_max_error_us,
+                ));
+            }
+        }
     }
 
     // Brutal 速率协商（对齐 Go）。两个方向的预算不能混：server_tx_rate 是
@@ -3283,6 +3329,15 @@ fn handle_handshake(
         fec_group: c_sess.fec_enc_k,
         // v7 配对方向性测量帧：仅在客户端请求且本端调度器已建立时启用。
         rtt_probe: req.rtt_probe,
+        abs_owd: req.abs_owd && core.clock_sync,
+        abs_owd_max_error_us: if req.abs_owd && core.clock_sync {
+            crate::abs_owd::effective_abs_owd_max_err_us(
+                req.abs_owd_max_error_us,
+                core.clock_max_error_us,
+            )
+        } else {
+            0
+        },
         encrypt: core.encrypt,
         enc_algo: response_enc_algo,
         enc_salt: response_enc_salt,

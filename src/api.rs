@@ -61,6 +61,11 @@ pub struct HandshakeReq {
     // v7 跨路径配对测量探针（0x08/0x09，使用单调时钟）。仅在双方协商支持时启用。
     #[serde(default, skip_serializing_if = "is_false")]
     pub rtt_probe: bool,
+    // Negotiated opt-in calibrated absolute one-way delay frames (0x0A/0x0B).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub abs_owd: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub abs_owd_max_error_us: u32,
     #[serde(default, skip_serializing_if = "is_false")]
     pub encrypt: bool,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
@@ -144,6 +149,11 @@ pub struct HandshakeResp {
     // 服务端是否同意启用跨路径 RTT 探针（与客户端声明取交集）。
     #[serde(default, skip_serializing_if = "is_false")]
     pub rtt_probe: bool,
+    // Negotiated opt-in calibrated absolute one-way delay frames (0x0A/0x0B).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub abs_owd: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub abs_owd_max_error_us: u32,
     #[serde(default, skip_serializing_if = "is_false")]
     pub encrypt: bool,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
@@ -189,6 +199,9 @@ mod peer_info_protocol_tests {
 }
 
 pub fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+pub fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 pub fn is_zero_u16(v: &u16) -> bool {

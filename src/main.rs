@@ -13,6 +13,7 @@ static GLOBAL_ALLOCATOR: alloc_profile::CountingAllocator = alloc_profile::Count
 #[cfg(feature = "alloc-profile")]
 mod alloc_profile;
 
+pub mod abs_owd;
 pub mod adaptive_multipath;
 pub mod api;
 pub mod buffer;
@@ -122,6 +123,9 @@ pub struct Args {
     pub priority_data: i64,
     // 跨路径探针物理锚定下界（µs，默认 1000）。观察/分解用，不进线路格式。
     pub probe_min_half_rtt_us: i64,
+    // Opt-in calibrated absolute one-way delay measurement (0x0A/0x0B).
+    pub clock_sync: bool,
+    pub clock_max_error_us: i64,
     // 候选资格门准入窗口（ms，[1,500]，默认 20）。双向吞吐区间（rttMode）回程
     // 拥塞门的判定窗（对齐 Go sched_envelope_ms；fwd 门维度 Rust 尚未镜像）。
     pub sched_envelope_ms: i64,
@@ -179,6 +183,11 @@ struct ConfigFile {
     // 跨路径探针的物理锚定下界（µs，[0,3600000]，默认 1000）。不进线路格式。
     #[serde(default)]
     probe_min_half_rtt_us: Option<i64>,
+    // Opt-in calibrated absolute one-way delay measurement (0x0A/0x0B).
+    #[serde(default)]
+    clock_sync: bool,
+    #[serde(default)]
+    clock_max_error_us: i64,
     // 候选资格门准入窗口（ms，[1,500]，默认 20）。双向吞吐区间（rttMode）回程
     // 拥塞门的判定窗（对齐 Go sched_envelope_ms）。
     #[serde(default)]
@@ -476,6 +485,12 @@ fn load_config_file(path: &str) -> Result<Args, String> {
         priority_control: cfg.priority_control.unwrap_or(7),
         priority_data: cfg.priority_data.unwrap_or(5),
         probe_min_half_rtt_us: cfg.probe_min_half_rtt_us.unwrap_or(1000),
+        clock_sync: cfg.clock_sync,
+        clock_max_error_us: if cfg.clock_max_error_us == 0 {
+            crate::abs_owd::DEFAULT_CLOCK_MAX_ERROR_US as i64
+        } else {
+            cfg.clock_max_error_us
+        },
         sched_envelope_ms: cfg.sched_envelope_ms.unwrap_or(
             crate::adaptive_multipath::SCHED_ENVELOPE_DEFAULT_MS as i64,
         ),
@@ -592,6 +607,16 @@ fn validate_args(args: &Args) -> Result<(), String> {
     // 物理锚定下界 [0,3600000]µs；对齐 Go config.go:437-439。
     if !(0..=3_600_000).contains(&args.probe_min_half_rtt_us) {
         return Err("probe_min_half_rtt_us must be in [0, 3600000]".into());
+    }
+    if !(crate::abs_owd::MIN_CLOCK_MAX_ERROR_US as i64
+        ..=crate::abs_owd::MAX_CLOCK_MAX_ERROR_US as i64)
+        .contains(&args.clock_max_error_us)
+    {
+        return Err(format!(
+            "clock_max_error_us must be in [{}, {}]",
+            crate::abs_owd::MIN_CLOCK_MAX_ERROR_US,
+            crate::abs_owd::MAX_CLOCK_MAX_ERROR_US
+        ));
     }
     // 资格门准入窗口 [1,500]ms（对齐 Go sched_envelope_ms 校验）。
     if !(crate::adaptive_multipath::SCHED_ENVELOPE_MIN_MS
@@ -1096,9 +1121,30 @@ mod tests {
         a.priority_control = 7;
         a.priority_data = 5;
         a.probe_min_half_rtt_us = 1000;
+        a.clock_max_error_us = crate::abs_owd::DEFAULT_CLOCK_MAX_ERROR_US as i64;
         a.sched_envelope_ms = crate::adaptive_multipath::SCHED_ENVELOPE_DEFAULT_MS as i64;
         a.sched_health_penalty_us =
             crate::adaptive_multipath::SCHED_HEALTH_PENALTY_DEFAULT_US as i64;
+    }
+
+    #[test]
+    fn clock_max_error_us_validation_matches_go() {
+        let mut a = Args::default();
+        fill_stage1_defaults(&mut a);
+        a.mode = "client".into();
+        a.psk = "test-only-high-entropy-secret-4e390397818f".into();
+        a.addr = "10.0.0.1:4000".into();
+        a.loglevel = "info".into();
+        a.conns = 1;
+        a.fec_group = 4;
+        a.clock_max_error_us = 100;
+        assert!(validate_args(&a).is_ok());
+        a.clock_max_error_us = 1_000_000;
+        assert!(validate_args(&a).is_ok());
+        for bad in [0, 99, -1, 1_000_001] {
+            a.clock_max_error_us = bad;
+            assert!(validate_args(&a).is_err(), "clock_max_error_us={bad} should fail");
+        }
     }
 
     #[test]
