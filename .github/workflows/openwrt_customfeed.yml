@@ -114,7 +114,24 @@ jobs:
             build-essential bison flex gawk gettext git libncurses-dev \
             libssl-dev python3 rsync unzip zlib1g-dev file curl zstd
 
+      - name: Resolve package version
+        id: version
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            value="$GITHUB_REF_NAME"
+          else
+            value="$(git describe --tags --long --always 2>/dev/null || true)"
+          fi
+          if [[ -z "$value" ]]; then
+            value="$(git rev-parse --short HEAD)"
+          fi
+          printf 'value=%s\n' "$value" >> "$GITHUB_OUTPUT"
+
       - name: Cross-compile tlsvpn-rs binary
+        env:
+          TLSVPN_VERSION: ${{ steps.version.outputs.value }}
         run: |
           cargo zigbuild --release --locked --target "${{ matrix.rust_target }}"
           ls -lh "target/${{ matrix.rust_target }}/release/tlsvpn"
@@ -147,21 +164,6 @@ jobs:
           fi
           chmod 600 "$key"
           chmod 644 "$public_key"
-
-      - name: Resolve package version
-        id: version
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            value="$GITHUB_REF_NAME"
-          else
-            value="$(git describe --tags --long --always 2>/dev/null || true)"
-          fi
-          if [[ -z "$value" ]]; then
-            value="$(git rev-parse --short HEAD)"
-          fi
-          printf 'value=%s\n' "$value" >> "$GITHUB_OUTPUT"
 
       - name: Build signed custom feed
         env:
