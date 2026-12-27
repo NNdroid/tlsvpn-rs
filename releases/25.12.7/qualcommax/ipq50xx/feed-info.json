@@ -1,0 +1,9 @@
+{
+  "package": "tlsvpn-rs",
+  "openwrt_version": "25.12.7",
+  "target": "qualcommax",
+  "subtarget": "ipq50xx",
+  "source_version": "1b0afc5a7250cc2c81649a2bcd17452e5bb840d2",
+  "package_version": "v1.0.20261111-26-g1b0afc5",
+  "public_key_file": "tlsvpn-rs-feed.pem"
+}
