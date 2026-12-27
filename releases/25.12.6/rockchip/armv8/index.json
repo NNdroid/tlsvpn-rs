@@ -1,0 +1,142 @@
+{
+  "packages": [
+    {
+      "name": "luci-i18n-tlsvpn-rs-de",
+      "version": "0.261227.04601",
+      "hashes": "9c7964d36d7a445926ab7e6df574cf94b29693505635cc2485a97a286e7ae345",
+      "description": "Translation for luci-proto-tlsvpn-rs - Deutsch (German)",
+      "arch": "noarch",
+      "origin": "feeds/base/luci-proto-tlsvpn-rs",
+      "installed-size": 9143,
+      "file-size": 5468,
+      "depends": [
+        "libc",
+        "luci-proto-tlsvpn-rs"
+      ],
+      "provides": [
+        "luci-i18n-tlsvpn-rs-de-any"
+      ]
+    }, {
+      "name": "luci-i18n-tlsvpn-rs-fr",
+      "version": "0.261227.04601",
+      "hashes": "9d8e134daf832d181bff80ee2a6de7c2ab541dd85485cf647406c5790a8ec3f8",
+      "description": "Translation for luci-proto-tlsvpn-rs - Français (French)",
+      "arch": "noarch",
+      "origin": "feeds/base/luci-proto-tlsvpn-rs",
+      "installed-size": 9817,
+      "file-size": 5561,
+      "depends": [
+        "libc",
+        "luci-proto-tlsvpn-rs"
+      ],
+      "provides": [
+        "luci-i18n-tlsvpn-rs-fr-any"
+      ]
+    }, {
+      "name": "luci-i18n-tlsvpn-rs-ja",
+      "version": "0.261227.04601",
+      "hashes": "10c61802c32cbebb6d5681235acbd8770d5e230695b3a650ee62adb8c66a6ec4",
+      "description": "Translation for luci-proto-tlsvpn-rs - 日本語 (Japanese)",
+      "arch": "noarch",
+      "origin": "feeds/base/luci-proto-tlsvpn-rs",
+      "installed-size": 10903,
+      "file-size": 5783,
+      "depends": [
+        "libc",
+        "luci-proto-tlsvpn-rs"
+      ],
+      "provides": [
+        "luci-i18n-tlsvpn-rs-ja-any"
+      ]
+    }, {
+      "name": "luci-i18n-tlsvpn-rs-zh-cn",
+      "version": "0.261227.04601",
+      "hashes": "e4b1c16794ec8bad72c855e4029717d5f56888bb9f9faa8ad717b3433a5f9a26",
+      "description": "Translation for luci-proto-tlsvpn-rs - 简体中文 (Simplified Chinese)",
+      "arch": "noarch",
+      "origin": "feeds/base/luci-proto-tlsvpn-rs",
+      "installed-size": 8069,
+      "file-size": 5308,
+      "depends": [
+        "libc",
+        "luci-proto-tlsvpn-rs"
+      ],
+      "provides": [
+        "luci-i18n-tlsvpn-rs-zh-cn-any"
+      ]
+    }, {
+      "name": "luci-i18n-tlsvpn-rs-zh-tw",
+      "version": "0.261227.04601",
+      "hashes": "60492444977c17f7d0c42992e789b0fc48f9bdf5c7036efe46260e6c4c510951",
+      "description": "Translation for luci-proto-tlsvpn-rs - 正體中文 (Traditional Chinese)",
+      "arch": "noarch",
+      "origin": "feeds/base/luci-proto-tlsvpn-rs",
+      "installed-size": 8170,
+      "file-size": 5364,
+      "depends": [
+        "libc",
+        "luci-proto-tlsvpn-rs"
+      ],
+      "provides": [
+        "luci-i18n-tlsvpn-rs-zh-tw-any"
+      ]
+    }, {
+      "name": "luci-proto-tlsvpn-rs",
+      "version": "0.0.20261227_git1798332746-r1798332746",
+      "hashes": "7a69da21704a5f77753c0130a3b8787d9de697a790195e1020bea369856c9fc8",
+      "description": "LuCI support for the TLSVPN (Rust) netifd protocol",
+      "arch": "noarch",
+      "origin": "feeds/base/luci-proto-tlsvpn-rs",
+      "maintainer": "OpenWrt LuCI community",
+      "url": "https://github.com/openwrt/luci",
+      "installed-size": 16149,
+      "file-size": 5757,
+      "depends": [
+        "libc",
+        "tlsvpn-rs-proto"
+      ],
+      "provides": [
+        "luci-proto-tlsvpn-rs-any"
+      ]
+    }, {
+      "name": "tlsvpn-rs",
+      "version": "0.0.20261227_git1798332746-r1798332746",
+      "hashes": "01dcdff87425ad26a10a816c8549e7eb37b40e751545eabaf9735948a75ba9cf",
+      "description": "Rust port of TLSVPN: high-performance Layer-2 VPN over TCP+TLS with inner AEAD, XOR FEC, multipath scheduling, protocol v7 directional delay measurement and optional client-side ECMP source-port dialing. Coexists cleanly with Go tlsvpn.",
+      "arch": "aarch64_generic",
+      "license": "GPL-3.0",
+      "origin": "feeds/base/tlsvpn-rs",
+      "maintainer": "NNdroid",
+      "url": "https://github.com/NNdroid/tlsvpn-rs",
+      "installed-size": 7137356,
+      "file-size": 3345261,
+      "depends": [
+        "ca-bundle>=0",
+        "kmod-tun>=0",
+        "libc"
+      ],
+      "provides": [
+        "tlsvpn-rs-any"
+      ]
+    }, {
+      "name": "tlsvpn-rs-proto",
+      "version": "0.0.20261227_git1798332746-r1798332746",
+      "hashes": "980872bb9d3bd0c96e9cb37f1aec353cadfd91a4101f52a28a93c63a95813cc5",
+      "description": "Native OpenWrt netifd protocol integration (proto tlsvpn_rs) for TLSVPN (Rust) client interfaces. TLSVPN owns the TAP/data plane; netifd owns addresses, routes and firewall lifecycle.",
+      "arch": "noarch",
+      "license": "GPL-3.0",
+      "origin": "feeds/base/tlsvpn-rs",
+      "maintainer": "NNdroid",
+      "installed-size": 33617,
+      "file-size": 9787,
+      "depends": [
+        "libc",
+        "resolveip>=0",
+        "tlsvpn-rs"
+      ],
+      "provides": [
+        "tlsvpn-rs-proto-any"
+      ]
+    }
+  ]
+}

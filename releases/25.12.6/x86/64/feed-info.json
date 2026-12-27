@@ -1,0 +1,9 @@
+{
+  "package": "tlsvpn-rs",
+  "openwrt_version": "25.12.6",
+  "target": "x86",
+  "subtarget": "64",
+  "source_version": "1b0afc5a7250cc2c81649a2bcd17452e5bb840d2",
+  "package_version": "v1.0.20261227-1b0afc5+10",
+  "public_key_file": "tlsvpn-rs-feed.pem"
+}
